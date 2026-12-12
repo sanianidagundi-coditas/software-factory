@@ -1,16 +1,20 @@
-"""CLI: python -m factory --repo PATH --requirement FILE [options]"""
+"""CLI: python -m factory --requirement FILE|PDF [--repo PATH] [--repo-url URL] [--create-repo NAME] [options]"""
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from . import repo as R
-from .agents import Agents, FakeAgents
+from .agents import Agents, FakeAgents, OpenAgents
 from .clock import Clock
 from .config import Config
+from .floor import Floor
 from .pipeline import Inputs, Pipeline
+from .requirement import find_repo_url, read_requirement
 from .state import State
 
 
@@ -18,38 +22,158 @@ def read_opt(path: str | None) -> str:
     return Path(path).read_text(encoding="utf-8").strip() if path else ""
 
 
+def load_dotenv(*paths: Path) -> None:
+    """Minimal .env support (KEY=VALUE lines). Existing environment variables win."""
+    for path in paths:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def minutes_until(freeze: str, now: datetime | None = None) -> float:
+    """Minutes from now to the freeze: "HH:MM" (today, local time) or an ISO date-time
+    ("2026-12-12T17:00", "2026-12-12T17:00+05:30"). Raises ValueError if it is not in the future."""
+    now = now or datetime.now().astimezone()
+    text = freeze.strip()
+    if len(text) <= 5 and ":" in text:
+        h, m = (int(x) for x in text.split(":"))
+        at = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    else:
+        at = datetime.fromisoformat(text)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=now.tzinfo)
+    minutes = (at - now).total_seconds() / 60
+    if minutes <= 0:
+        raise ValueError(f"the freeze time {freeze} has already passed")
+    return minutes
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="factory", description="Automated software factory")
-    ap.add_argument("--repo", required=True, help="Path to the target git repository")
-    ap.add_argument("--requirement", required=True, help="File with the requirement text")
+    ap.add_argument("--repo", help="Path to the target git repository (with --repo-url: where to clone it; "
+                    "default ./work/<name>)")
+    ap.add_argument("--repo-url", help="Clone this repository first (HTTPS with GITHUB_TOKEN/GH_TOKEN, or SSH)")
+    ap.add_argument("--requirement", required=True,
+                    help="The requirement: a text/Markdown file or a PDF. Without --repo/--repo-url, the first "
+                         "GitHub repository link in it is cloned")
+    ap.add_argument("--create-repo", metavar="NAME",
+                    help="After cloning, create NAME in the logged-in GitHub account (gh), push the code there and "
+                         "deliver every task to it as a pull request; the original becomes remote 'upstream'")
+    ap.add_argument("--visibility", choices=["private", "public"], default="private",
+                    help="Visibility of the repo made by --create-repo (GitHub Pages on a private repo needs a "
+                         "paid plan)")
+    ap.add_argument("--issues-from", choices=["origin", "upstream"],
+                    help="Which repo's GitHub issues are new stories (default: upstream with --create-repo, "
+                         "else origin)")
+    ap.add_argument("--no-pages", action="store_true", help="Don't publish the report page with GitHub Pages")
     ap.add_argument("--change-request-file", help="File watched between tasks; when it appears or changes, the plan is updated")
-    ap.add_argument("--minutes", type=float, default=180, help="Time budget for the whole run")
+    ap.add_argument("--minutes", type=float, help="Time budget for the whole run (default 180, or up to --freeze)")
+    ap.add_argument("--freeze", help="Code freeze time: HH:MM today (local) or an ISO date-time. The budget "
+                    "ends there (the smaller of this and --minutes); the final report, logs and push happen "
+                    "within reserve_minutes before it")
+    ap.add_argument("--watch-minutes", type=float, default=0,
+                    help="After delivering, keep polling GitHub issues this long before sending `done` "
+                         "(new issues are always picked up between tasks)")
+    ap.add_argument("--no-issues", action="store_true", help="Ignore GitHub issues")
+    ap.add_argument("--hands-off", action="store_true",
+                    help="Never wait for a human: open questions take the planner's default at once "
+                         "(still recorded in decisions.json and FACTORY.md)")
     ap.add_argument("--standards", help="File with code standards from the organizers")
-    ap.add_argument("--report-format", help="File describing the required REPORT.md format")
-    ap.add_argument("--config", help="TOML config (models, effort, limits); see factory.example.toml")
-    ap.add_argument("--push", action="store_true", help="Push the branch after each task and at the end")
-    ap.add_argument("--fake-agents", help="Directory of canned agent responses (dry run, no API calls)")
+    ap.add_argument("--report-format", help="File describing the required FACTORY.md / report format")
+    ap.add_argument("--config", help="TOML config (models, endpoint, PR settings); see factory.example.toml")
+    ap.add_argument("--pr-mode", choices=["auto", "push", "github", "local"], help="Override pr.mode from the config")
+    ap.add_argument("--base-branch", help="Branch PRs merge into (default: the current branch)")
+    ap.add_argument("--fake-agents", help="Directory of canned agent responses (dry run, no model calls)")
+    ap.add_argument("--floor-url", help="Factory Floor server, e.g. http://10.0.0.5:8787 "
+                    "(default: FACTORY_FLOOR_URL; the token comes from FACTORY_TOKEN)")
+    ap.add_argument("--no-floor", action="store_true", help="Don't report to the Factory Floor")
     args = ap.parse_args(argv)
 
+    if args.freeze:
+        try:
+            budget = minutes_until(args.freeze)
+        except ValueError as e:
+            ap.error(f"--freeze: {e}")
+        args.minutes = budget if args.minutes is None else min(args.minutes, budget)
+        print(f"time budget: {args.minutes:.0f} minutes (freeze {args.freeze})")
+
+    if args.minutes is None:
+        args.minutes = 180.0
+
+    load_dotenv(Path.cwd() / ".env", Path(__file__).resolve().parent.parent / ".env")
+    if os.environ.get("GH_TOKEN") and not os.environ.get("GITHUB_TOKEN"):
+        os.environ["GITHUB_TOKEN"] = os.environ["GH_TOKEN"]
+    try:
+        requirement = read_requirement(args.requirement)
+    except (OSError, RuntimeError) as e:
+        print(f"error: cannot read the requirement: {e}", file=sys.stderr)
+        return 2
+    if not args.repo and not args.repo_url:
+        args.repo_url = find_repo_url(requirement)
+        if not args.repo_url:
+            ap.error("give --repo or --repo-url (no GitHub repository link found in the requirement)")
+        print(f"repository from the requirement: {args.repo_url}")
+    if args.repo_url:
+        name = args.create_repo or args.repo_url.rstrip("/").split("/")[-1].removesuffix(".git") or "repo"
+        dest = Path(args.repo or Path.cwd() / "work" / name).resolve()
+        try:
+            R.clone(args.repo_url, dest, os.environ.get("GITHUB_TOKEN", ""))
+        except R.GitError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        args.repo = str(dest)
     repo = Path(args.repo).resolve()
     if not R.is_git_repo(repo):
         print(f"error: {repo} is not a git repository", file=sys.stderr)
         return 2
     R.exclude_factory_dir(repo)  # before .factory/ exists, so the tree stays clean
+    if args.create_repo:
+        try:
+            R.create_own_repo(repo, args.create_repo, args.visibility)
+        except (R.GitError, OSError) as e:
+            print(f"error: could not set up the GitHub repo {args.create_repo}: {e}", file=sys.stderr)
+            return 2
 
     config = Config.load(Path(args.config) if args.config else None)
+    if args.pr_mode:
+        config.pr.mode = args.pr_mode
+    elif args.create_repo and not args.fake_agents:
+        config.pr.mode = "github"  # every task as a real pull request in the new repo
+    if args.base_branch:
+        config.pr.base_branch = args.base_branch
+    if args.hands_off:
+        config.hands_off, config.ask_human = True, False
+    R.set_identity(repo, config.git_name, config.git_email)  # only the factory commits
     state = State(repo)
+    state.save_text("requirement.md", requirement)
     clock = Clock(args.minutes, config.reserve_minutes, config.first_task_estimate_minutes)
-    agents = (FakeAgents(repo, Path(args.fake_agents).resolve(), state) if args.fake_agents
-              else Agents(repo, config, state))
+    if args.fake_agents:
+        agents = FakeAgents(repo, Path(args.fake_agents).resolve(), state)
+    elif config.backend == "claude":
+        agents = Agents(repo, config, state)
+    else:
+        agents = OpenAgents(repo, config, state)
     inputs = Inputs(
-        requirement=read_opt(args.requirement),
+        requirement=requirement,
         standards=read_opt(args.standards),
         report_format=read_opt(args.report_format),
         change_request_file=Path(args.change_request_file).resolve() if args.change_request_file else None,
-        push=args.push,
+        watch_minutes=args.watch_minutes,
     )
-    report = Pipeline(repo, inputs, config, agents, state, clock).run()
+    # A dry run never reports to the real floor (a stray `done` would set our finish time),
+    # unless a floor URL is given explicitly on the command line.
+    if args.no_floor or (args.fake_agents and not args.floor_url):
+        floor = Floor(log=state.log)
+    else:
+        floor = Floor.from_env(args.floor_url, log=state.log, usage=state.usage_report)
+    issues_from = args.issues_from or ("upstream" if args.create_repo else "origin")
+    report = Pipeline(repo, inputs, config, agents, state, clock, floor, issues=not args.no_issues,
+                      issues_remote=issues_from, pages=not args.no_pages).run()
     print(f"report: {report}")
     return 0
 

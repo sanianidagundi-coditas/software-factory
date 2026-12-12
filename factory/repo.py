@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 SKIP_DIRS = {
-    ".git", ".factory", "node_modules", ".venv", "venv", "env", "__pycache__", "dist", "build",
+    ".git", ".factory", "factory-logs", "node_modules", ".venv", "venv", "env", "__pycache__", "dist", "build",
     "target", ".next", ".nuxt", "coverage", ".idea", ".vscode", ".gradle", ".mypy_cache",
     ".pytest_cache", ".tox", "vendor", "bin", "obj",
 }
@@ -17,6 +17,11 @@ MARKERS = {
     "package-lock.json": "npm",
     "yarn.lock": "yarn",
     "pnpm-lock.yaml": "pnpm",
+    "pnpm-workspace.yaml": "pnpm workspace (monorepo: run package scripts with pnpm -C <dir> or --filter)",
+    ".nvmrc": "Node version pinned (.nvmrc)",
+    ".npmrc": "npm registry config (.npmrc; private registry may need a token in ~/.npmrc)",
+    "compose.yaml": "docker compose services",
+    "docker-compose.yaml": "docker compose services",
     "bun.lockb": "bun",
     "tsconfig.json": "TypeScript",
     "pyproject.toml": "Python (pyproject)",
@@ -44,7 +49,7 @@ MARKERS = {
 }
 
 KEY_FILE_NAMES = [
-    "README.md", "README.rst", "README", "CONTRIBUTING.md", "package.json", "pyproject.toml",
+    "AGENTS.md", "CLAUDE.md", "README.md", "README.rst", "README", "CONTRIBUTING.md", "package.json", "pyproject.toml",
     "setup.cfg", "pytest.ini", "tox.ini", "Makefile", "go.mod", "Cargo.toml", "pom.xml",
     "build.gradle", "build.gradle.kts", "composer.json", "Gemfile", ".gitlab-ci.yml", "Jenkinsfile",
 ]
@@ -90,13 +95,46 @@ def file_tree(repo: Path, max_entries: int = 400) -> str:
     return "\n".join(out)
 
 
+GLOB_MARKERS = {
+    "vite.config.*": "Vite", "vitest.config.*": "Vitest", "vitest.workspace.*": "Vitest workspace",
+    "drizzle.config.*": "Drizzle ORM (migrations)", "playwright.config.*": "Playwright tests",
+}
+WORKSPACE_GLOBS = ["apps/*/package.json", "packages/*/package.json", "services/*/package.json"]
+
+
 def stack_hints(repo: Path) -> str:
     hints = [f"- {m}: {h}" for m, h in MARKERS.items() if (repo / m).exists()]
+    for pattern, hint in GLOB_MARKERS.items():
+        found = sorted({p.relative_to(repo).as_posix() for d in ("", "*/*/") for p in repo.glob(d + pattern)
+                        if "node_modules" not in p.parts})
+        if found:
+            hints.append(f"- {', '.join(found[:6])}: {hint}")
+    pkgs = workspace_packages(repo)
+    if pkgs:
+        hints.append(f"- workspace packages: {', '.join(pkgs)}")
     return "\n".join(hints) or "- (no known marker files found)"
 
 
-def key_files(repo: Path, max_chars_each: int = 4000, max_total: int = 24000) -> str:
+def workspace_packages(repo: Path) -> list[str]:
+    return sorted(p.parent.relative_to(repo).as_posix() for g in WORKSPACE_GLOBS for p in repo.glob(g))
+
+
+def package_of(repo: Path, rel_file: str) -> tuple[str, str]:
+    """Nearest folder with a package.json above `rel_file` (repo-relative), and the file's path
+    relative to it: ("apps/api", "src/x.test.ts"). ("." , rel_file) when there is none below the root."""
+    parts = rel_file.replace("\\", "/").split("/")
+    for i in range(len(parts) - 1, 0, -1):
+        d = "/".join(parts[:i])
+        if (repo / d / "package.json").is_file():
+            return d, "/".join(parts[i:])
+    return ".", "/".join(parts)
+
+
+def key_files(repo: Path, max_chars_each: int = 4000, max_total: int = 32000) -> str:
     paths = [repo / n for n in KEY_FILE_NAMES if (repo / n).is_file()]
+    if (repo / "pnpm-workspace.yaml").is_file():
+        paths.append(repo / "pnpm-workspace.yaml")
+    paths += [repo / d / "package.json" for d in workspace_packages(repo)][:6]
     wf = repo / ".github" / "workflows"
     if wf.is_dir():
         paths += sorted(wf.glob("*.y*ml"))[:3]
@@ -111,6 +149,32 @@ def key_files(repo: Path, max_chars_each: int = 4000, max_total: int = 24000) ->
         parts.append(block)
         total += len(block)
     return "\n".join(parts) or "(none found)"
+
+
+UI_RULES_GLOBS = ["node_modules/*/agents/llms.txt", "node_modules/@*/*/agents/llms.txt",
+                  "*/*/node_modules/*/agents/llms.txt", "*/*/node_modules/@*/*/agents/llms.txt"]
+
+
+def ui_rules(repo: Path, max_chars: int = 12000) -> str:
+    """Rules for coding agents that UI libraries ship inside their package (agents/llms.txt).
+    Found by a generic search after install; deduplicated by package (a workspace may hold copies)."""
+    seen: dict[str, Path] = {}
+    for pattern in UI_RULES_GLOBS:
+        for p in sorted(repo.glob(pattern)):
+            pkg = p.parent.parent.name if not p.parent.parent.parent.name.startswith("@") else \
+                f"{p.parent.parent.parent.name}/{p.parent.parent.name}"
+            seen.setdefault(pkg, p)
+    parts = []
+    for pkg, p in seen.items():
+        rel = p.relative_to(repo).as_posix()
+        full = p.with_name("llms-full.txt")
+        extra = f". Fuller rules: {full.relative_to(repo).as_posix()}" if full.exists() else ""
+        body = trim(read_text(p), max_chars)
+        room = max_chars * 2 - len(body)  # llms-full.txt gets what llms.txt leaves of twice the budget
+        if full.exists() and room > 2000:
+            body += f"\n\n----- {full.name} (start) -----\n{trim(read_text(full), room)}"
+        parts.append(f"===== {pkg} ({rel}){extra} =====\n{body}")
+    return "\n\n".join(parts)
 
 
 def read_text(path: Path) -> str:
@@ -197,12 +261,37 @@ def changed_files(repo: Path, base: str) -> list[str]:
     return [l for l in out.splitlines() if l]
 
 
-def commit_all(repo: Path, message: str) -> str | None:
+def commit_all(repo: Path, message: str, log=print) -> str | None:
     git(repo, "add", "-A")
+    return commit_staged(repo, message, log)
+
+
+def commit_staged(repo: Path, message: str, log=print) -> str | None:
+    """Commit what is staged, after the secret guard and the forbidden-term audit (names in the
+    added lines or the git identity stop the commit; the message is scrubbed). None when there is
+    nothing to commit."""
+    from . import audit
+    from .secrets_guard import SecretLeak, check_staged, redact
+    try:
+        check_staged(repo, log=log)
+        audit.check_staged(repo)
+        audit.check_identity(repo, bot_email(repo))
+    except (SecretLeak, audit.ForbiddenTerm) as e:
+        git(repo, "reset", "-q", check=False)
+        raise GitError(str(e)) from e
     if git(repo, "diff", "--cached", "--name-only") == "":
         return None
-    git(repo, "commit", "-q", "-m", message)
+    git(repo, "commit", "-q", "-m", redact(message))
     return head(repo)
+
+
+def check_merge_identity(repo: Path) -> None:
+    """Before a merge commit: the identity must be the factory's own and hold no forbidden term."""
+    from . import audit
+    try:
+        audit.check_identity(repo, bot_email(repo))
+    except audit.ForbiddenTerm as e:
+        raise GitError(str(e)) from e
 
 
 def reset_to(repo: Path, sha: str) -> None:
@@ -211,7 +300,100 @@ def reset_to(repo: Path, sha: str) -> None:
 
 
 def has_remote(repo: Path) -> bool:
-    return git(repo, "remote", check=False) != ""
+    return git(repo, "remote", "get-url", "origin", check=False) != ""
+
+
+def set_identity(repo: Path, name: str, email: str) -> None:
+    """The factory's own git name for every commit and merge (repo-local config only). The email is
+    also kept as factory.botEmail: every commit is checked against it."""
+    git(repo, "config", "user.name", name)
+    git(repo, "config", "user.email", email)
+    git(repo, "config", "factory.botEmail", email)
+
+
+def bot_email(repo: Path) -> str:
+    return git(repo, "config", "--local", "factory.botEmail", check=False).strip()
+
+
+def authed_url(url: str, token: str) -> str:
+    """https://github.com/o/r(.git) -> https://x-access-token:TOKEN@github.com/o/r.git. Others unchanged."""
+    if not token or not url.startswith("https://") or "@" in url.split("/")[2]:
+        return url
+    return "https://x-access-token:" + token + "@" + url[len("https://"):]
+
+
+def clone(url: str, dest: Path, token: str = "") -> Path:
+    """Clone `url` into `dest` (or reuse it if it is already a clone). A token is used for private
+    HTTPS repos; SSH URLs use the machine's SSH key. The token is never left in .git/config."""
+    if dest.exists() and is_git_repo(dest):
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run(["git", "clone", "-q", authed_url(url, token), str(dest)], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        err = (p.stderr or p.stdout).replace(token, "***") if token else (p.stderr or p.stdout)
+        raise GitError(f"git clone failed: {err.strip()[:400]}")
+    if token:
+        # Keep pushing working without storing the token: a per-repo credential helper reads it
+        # from the environment at push time.
+        git(dest, "remote", "set-url", "origin", url)
+        git(dest, "config", "credential.helper", "")
+        git(dest, "config", "--add", "credential.helper",
+            "!f() { echo username=x-access-token; echo password=$GITHUB_TOKEN; }; f")
+    return dest
+
+
+def _gh(*args: str) -> str:
+    p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=120)
+    if p.returncode != 0:
+        raise GitError(f"gh {' '.join(args[:3])} failed: {(p.stderr or p.stdout).strip()[:300]}")
+    return (p.stdout or "").strip()
+
+
+def github_slug(remote_url: str) -> str:
+    """owner/repo from a GitHub remote URL ('' if it isn't one)."""
+    import re
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", remote_url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else ""
+
+
+def create_own_repo(repo: Path, name: str, visibility: str = "private", gh=None, url: str = "",
+                    log=print) -> str:
+    """Move a fresh clone over to a repository of the logged-in GitHub account.
+
+    Creates <me>/<name> with `gh` (or reuses it), renames the clone's origin to `upstream`, adds the new
+    repository as `origin` and pushes the current branch, so all later work goes there. Running it again
+    on the same clone does nothing new. Returns the new repository's HTTPS URL.
+    """
+    gh = gh or _gh
+    owner = gh("api", "user", "--jq", ".login").strip()
+    if not owner:
+        raise GitError("gh is not logged in (run `gh auth login`)")
+    slug = f"{owner}/{name}"
+    target = url or f"https://github.com/{slug}.git"
+    origin = git(repo, "remote", "get-url", "origin", check=False)
+    if origin.rstrip("/").removesuffix(".git") == target.rstrip("/").removesuffix(".git"):
+        log(f"own repo: origin is already {slug}")
+        return target
+    try:
+        gh("repo", "view", slug, "--json", "name")
+        log(f"own repo: {slug} exists already, using it")
+    except GitError:
+        gh("repo", "create", slug, f"--{visibility}")
+        log(f"own repo: created {slug} ({visibility})")
+    if origin and not git(repo, "remote", "get-url", "upstream", check=False):
+        git(repo, "remote", "rename", "origin", "upstream")
+    else:
+        git(repo, "remote", "remove", "origin", check=False)
+    git(repo, "remote", "add", "origin", target)
+    # gh prefers a remote called `upstream` when it picks the repo for `gh pr ...`; this is what
+    # `gh repo set-default` writes, so PRs always go to the new repo.
+    git(repo, "config", "remote.origin.gh-resolved", "base")
+    branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    git(repo, "push", "-q", "-u", "origin", f"{branch}:{branch}")
+    log(f"own repo: pushed {branch} to {slug}; the original stays as remote 'upstream'")
+    return target
 
 
 def push(repo: Path, branch: str) -> str:

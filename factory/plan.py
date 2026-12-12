@@ -8,7 +8,8 @@ import re
 from typing import Any
 
 # Fields the script adds to tasks; agents never see them in their schemas.
-INTERNAL_FIELDS = ("commit", "blocked_reason", "notes")
+INTERNAL_FIELDS = ("commit", "pr", "blocked_reason", "notes", "issues")
+DESIGN_LISTS = ("api", "data_model", "ui", "test_strategy")
 
 
 def task_num(task_id: str) -> int:
@@ -30,6 +31,13 @@ def repair(plan: dict, *, max_tasks: int = 12) -> tuple[dict, list[str]]:
     notes: list[str] = []
     plan.setdefault("requirement_points", [])
     plan.setdefault("assumptions", [])
+    design = plan.get("design") if isinstance(plan.get("design"), dict) else {}
+    if not design:
+        notes.append("Planner gave no design; tasks run without a shared contract.")
+    plan["design"] = {
+        "summary": str(design.get("summary") or ""),
+        **{k: [x for x in as_list(design.get(k)) if x] for k in DESIGN_LISTS},
+    }
     tasks: list[dict] = plan.setdefault("tasks", [])
 
     seen: set[str] = set()
@@ -98,6 +106,10 @@ def merge_replan(old: dict, new: dict) -> tuple[dict, list[str]]:
         merged.append(t)
     out = {**new, "tasks": merged}
     out.pop("change_summary", None)
+    new_design = new.get("design") if isinstance(new.get("design"), dict) else {}
+    if not (new_design.get("summary") or any(new_design.get(k) for k in DESIGN_LISTS)) and old.get("design"):
+        out["design"] = copy.deepcopy(old["design"])
+        notes.append("Replanner gave no design; kept the previous one.")
     return out, notes
 
 
@@ -130,8 +142,35 @@ def for_agent(task: dict) -> str:
 
 def with_status(plan: dict) -> str:
     return json.dumps(
-        {"requirement_points": plan["requirement_points"], "tasks": plan["tasks"]}, indent=2
+        {"requirement_points": plan["requirement_points"], "design": plan.get("design", {}),
+         "tasks": plan["tasks"]}, indent=2
     )
+
+
+def design_md(plan: dict) -> str:
+    """The design as Markdown: the contract every builder, fixer and reviewer works to."""
+    d = plan.get("design") or {}
+    if not (d.get("summary") or any(d.get(k) for k in DESIGN_LISTS)):
+        return "(no design: follow the task description)"
+    out = ["# Design", "", d.get("summary") or ""]
+    if d.get("api"):
+        out += ["", "## API contract", "", "| Method | Path | Request | Response | Errors | Status |",
+                "|---|---|---|---|---|---|"]
+        for e in d["api"]:
+            cells = [str(e.get(k, "")).replace("|", "\\|").replace("\n", " ") or "-"
+                     for k in ("method", "path", "request", "response", "errors", "status")]
+            out.append("| " + " | ".join(cells) + " |")
+    if d.get("data_model"):
+        out += ["", "## Data model", ""] + [f"- **{c.get('entity', '?')}**: {c.get('change', '')}" for c in d["data_model"]]
+    if d.get("ui"):
+        out += ["", "## UI", ""]
+        for u in d["ui"]:
+            calls = ", ".join(as_list(u.get("calls"))) or "none"
+            out.append(f"- **{u.get('name', '?')}** (`{u.get('file', '?')}`): {u.get('behaviour', '')} "
+                       f"States: {u.get('states', '-')}. Calls: {calls}.")
+    if d.get("test_strategy"):
+        out += ["", "## Test strategy", ""] + [f"- {t}" for t in d["test_strategy"]]
+    return "\n".join(out).strip()
 
 
 def task_paths(task: dict) -> list[str]:

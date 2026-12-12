@@ -1,1 +1,8 @@
-claude-agent-sdk>=0.2.192
+openai>=1.60
+jsonschema>=4.20
+# Requirement given as a PDF
+pypdf>=5
+# Real-browser checks (then: python -m playwright install chromium)
+playwright>=1.49
+# Optional: only for backend = "claude"
+# claude-agent-sdk>=0.2.192

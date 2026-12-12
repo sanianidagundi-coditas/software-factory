@@ -6,7 +6,7 @@ Scenario on a tiny Python repo:
 - T2 gets a blocking review comment -> one review round -> commit amended
 - T3's builder writes a wrong test -> fixer can't fix it -> blocked and its files reset
 - T4 builds and is approved
-- final review, reporter -> REPORT.md committed
+- final review, reporter -> FACTORY.md and factory-logs/ committed
 """
 
 import json
@@ -137,14 +137,40 @@ def test_full_run_with_fake_agents(tmp_path):
     assert "divide" not in calc and "power" in calc and "Small calculator" in calc
     assert not (repo / "tests" / "test_divide.py").exists()
 
-    log = git(repo, "log", "--format=%s%n%b---", "main..HEAD")
-    subjects = [l for l in git(repo, "log", "--format=%s", "main..HEAD").splitlines()]
-    assert subjects == ["docs: factory run report", "T4: power", "T2: multiply", "T1: subtract"]
-    assert "Review feedback addressed." in log
-    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").startswith("factory/")
+    # Local PR flow: every finished task is a --no-ff merge into main; no feature branches left.
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+    merges = git(repo, "log", "--merges", "--format=%s", "main").splitlines()
+    assert merges == ["Merge branch 'docs/factory-report'", "Merge branch 'feat/t4-power'",
+                      "Merge branch 'feat/t2-multiply'", "Merge branch 'feat/t1-subtract'"]
+    all_commits = git(repo, "log", "--no-merges", "--format=%s", "main").splitlines()
+    commits = [c for c in all_commits if not c.startswith("chore(factory)")]
+    assert commits[:5] == ["docs: add FACTORY.md, the software factory run report", "feat(T4): power",
+                           "fix(T2): address review feedback", "feat(T2): multiply", "feat(T1): subtract"]
+    assert "chore(factory): final logs" in all_commits and "chore(factory): logs up to T1" in all_commits
+
+    # Only the factory commits: every commit made during the run carries its own git identity.
+    root = git(repo, "rev-list", "--max-parents=0", "main").strip()
+    people = git(repo, "log", "--format=%an <%ae>%n%cn <%ce>", f"{root}..main").split("\n")
+    assert set(people) - {""} == {"Software Factory Bot <software-factory-bot@users.noreply.github.com>"}
+
+    # The trail is committed: run log, plan and one transcript per agent call.
+    logs = repo / "factory-logs"
+    assert (logs / "run.log").exists() and (logs / "plan.json").exists()
+    transcripts = sorted(p.name for p in (logs / "agents").glob("*.md"))
+    assert transcripts[0] == "001-scout.md" and any(n.endswith("-reporter.md") for n in transcripts)
+    assert "## Prompt" in (logs / "agents" / "001-scout.md").read_text(encoding="utf-8")
+    assert "factory-logs/run.log" in git(repo, "ls-files")
+    assert git(repo, "branch", "--format=%(refname:short)").split() == ["main"]
     assert git(repo, "status", "--porcelain") == ""  # .factory/ is excluded, tree clean
 
-    assert (repo / "REPORT.md").read_text().startswith("# Report")
+    # Each PR description is saved, with acceptance criteria, checks and the AI review.
+    pr_t2 = (repo / ".factory" / "prs" / "feat_t2-multiply.md").read_text()
+    assert "## Acceptance criteria" in pr_t2 and "PASS" in pr_t2
+    assert "changes_requested" in pr_t2 and "follow-up commit" in pr_t2
+    t1 = next(t for t in plan["tasks"] if t["id"] == "T1")
+    assert t1["pr"].endswith("feat_t1-subtract.md") and len(t1["commit"]) == 40
+
+    assert (repo / "FACTORY.md").read_text().startswith("# Report")
     assert (repo / ".factory" / "REPORT.fallback.md").exists()
     assumptions = json.loads((repo / ".factory" / "assumptions.json").read_text())
     assert {"source": "scout", "assumption": "scout assumption"} in assumptions
@@ -152,6 +178,52 @@ def test_full_run_with_fake_agents(tmp_path):
     assert any("T3 blocked" in e["event"] for e in timeline)
     baseline = json.loads((repo / ".factory" / "baseline.json").read_text())
     assert baseline["test_all"]["exit_code"] == 0
+
+
+def test_full_run_reports_to_floor(tmp_path, monkeypatch):
+    from tests.test_floor import Recorder
+
+    rec = Recorder()
+    monkeypatch.setenv("FACTORY_TOKEN", "ft_e2e")
+    try:
+        repo = make_repo(tmp_path)
+        responses = make_responses(tmp_path)
+        req = tmp_path / "req.md"
+        req.write_text("Add subtract, multiply and divide to calc.py")
+        cr = tmp_path / "cr.md"
+        cr.write_text("Also add power.")
+        assert main(["--repo", str(repo), "--requirement", str(req), "--change-request-file", str(cr),
+                     "--minutes", "60", "--fake-agents", str(responses), "--floor-url", rec.url]) == 0
+    finally:
+        rec.close()
+
+    types = rec.types()
+    assert types[0] == "pipeline" and types[-1] == "done" and types.count("done") == 1
+    done = rec.events[-1]
+    assert done["message"].startswith("3/4 tasks merged, 1 blocked · tests 4 passed / 0 failed"), done
+    assert done["progress"] == {"done": 3, "total": 4} and done["tests"] == {"passed": 4, "failed": 0}
+    # One artifact per merged task PR (local flow: no URL links).
+    assert [e["message"] for e in rec.events if e["type"] == "artifact"] == [
+        "T1 merged: subtract", "T2 merged: multiply", "T4 merged: power"]
+    stages_seen = [e["stage"] for e in rec.events]
+    assert set(stages_seen) <= set(rec.events[0]["stages"])
+
+
+def test_fake_run_never_reports_without_explicit_floor_url(tmp_path, monkeypatch):
+    from tests.test_floor import Recorder
+
+    rec = Recorder()
+    monkeypatch.setenv("FACTORY_FLOOR_URL", rec.url)
+    monkeypatch.setenv("FACTORY_TOKEN", "ft_e2e")
+    try:
+        repo = make_repo(tmp_path)
+        req = tmp_path / "req.md"
+        req.write_text("x")
+        assert main(["--repo", str(repo), "--requirement", str(req),
+                     "--fake-agents", str(make_responses(tmp_path))]) == 0
+    finally:
+        rec.close()
+    assert rec.events == []  # a dry run must never set our finish time
 
 
 def test_dirty_repo_still_writes_report(tmp_path):
