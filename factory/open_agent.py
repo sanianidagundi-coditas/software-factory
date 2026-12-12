@@ -17,7 +17,7 @@ from typing import Any
 
 import jsonschema
 
-from .tools import ToolError, Toolbox, specs_for
+from .tools import ToolError, Toolbox
 
 SUBMIT = "submit_result"
 
@@ -28,13 +28,16 @@ class AgentFailed(RuntimeError):
 
 @dataclass
 class LLMSettings:
-    base_url: str = "https://openrouter.ai/api/v1"
-    api_key_env: str = "OPENROUTER_API_KEY"
+    # Any OpenAI-compatible endpoint. Empty = LLM_BASE_URL from the environment / .env (see Config.load).
+    # Defaults below are tuned for the organizers' shared endpoint (131k-token context, ~12-15 tokens/s).
+    base_url: str = ""
+    api_key_env: str = "LLM_API_KEY"
+    free_endpoint: bool = False  # true = report cost 0 for every model (free or self-hosted endpoint)
     models: list[str] = field(default_factory=list)  # fallback chain, first = preferred
     temperature: float = 0.2
-    max_output_tokens: int = 8192
-    max_context_chars: int = 240_000  # ~60k tokens; older tool output is trimmed beyond this
-    request_timeout_s: float = 300.0
+    max_output_tokens: int = 4096  # ~5 min per reply at the endpoint's speed
+    max_context_chars: int = 360_000  # ~90k tokens; older tool output is trimmed beyond this
+    request_timeout_s: float = 900.0  # slow shared GPUs: long replies take minutes
     max_retries_per_model: int = 3
     allow_paid_models: bool = False  # OpenRouter: refuse models without the ':free' suffix
 
@@ -52,6 +55,8 @@ def check_free_models(s: "LLMSettings", models: list[str]) -> None:
 def make_client(s: LLMSettings):
     from openai import OpenAI  # imported lazily so tests can inject a fake client
 
+    if not s.base_url:
+        raise AgentFailed("No model endpoint: set LLM_BASE_URL in .env (or [llm] base_url in factory.toml).")
     key = os.environ.get(s.api_key_env, "")
     if not key and "localhost" not in s.base_url and "127.0.0.1" not in s.base_url:
         raise AgentFailed(f"No API key: set {s.api_key_env} (environment or .env file).")
@@ -68,17 +73,19 @@ class Outcome:
 
 
 class OpenAgent:
-    def __init__(self, client, settings: LLMSettings, toolbox: Toolbox, log=print):
+    def __init__(self, client, settings: LLMSettings, toolbox: Toolbox, log=print, on_usage=None):
         self.client = client
         self.s = settings
         self.toolbox = toolbox
         self.log = log
+        self.on_usage = on_usage  # called (model, prompt_tokens, completion_tokens) after each model reply
         self.dead_models: set[str] = set()  # models that failed hard this run
+        self.last_messages: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ main
     def run(self, role: str, system: str, prompt: str, schema: dict | None, models: list[str],
             max_turns: int) -> Outcome:
-        tools = specs_for(role)
+        tools = self.toolbox.specs_for(role)
         if schema is not None:
             tools = tools + [_submit_spec(schema)]
         finish = (
@@ -91,6 +98,7 @@ class OpenAgent:
             {"role": "system", "content": system + finish},
             {"role": "user", "content": prompt},
         ]
+        self.last_messages = messages  # the caller saves the transcript, even after a failure
         validator = _validator(schema) if schema else None
         usage = [0, 0]
         nudges = 0
@@ -169,9 +177,15 @@ class OpenAgent:
                     resp = self.client.chat.completions.create(**kwargs)
                     if not getattr(resp, "choices", None):
                         raise _Transient(f"empty response: {getattr(resp, 'error', '')}")
-                    if resp.usage:
-                        usage[0] += resp.usage.prompt_tokens or 0
-                        usage[1] += resp.usage.completion_tokens or 0
+                    pt = (resp.usage.prompt_tokens or 0) if resp.usage else 0
+                    ct = (resp.usage.completion_tokens or 0) if resp.usage else 0
+                    usage[0] += pt
+                    usage[1] += ct
+                    if self.on_usage:
+                        try:
+                            self.on_usage(model, pt, ct)
+                        except Exception:
+                            pass  # accounting must never break an agent run
                     return _as_dict(resp.choices[0].message), model
                 except Exception as e:  # classify without depending on one SDK's classes
                     kind, wait = _classify(e)

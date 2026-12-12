@@ -1,8 +1,9 @@
-"""Developer-style delivery: one branch and one pull request per task, merged before the next starts.
+"""Developer-style delivery: one branch per task, merged before the next starts.
 
+PushFlow (the default with a remote) merges each task branch locally with a --no-ff merge commit made
+by the factory's own git identity, then pushes the base branch: every commit on main is the factory's.
 GitHubFlow uses the `gh` CLI (push, PR with a structured description, AI review comment, wait for CI,
-merge). LocalFlow does the same with local branches and --no-ff merge commits, and saves each PR
-description under .factory/prs/ — used when the repo has no GitHub remote.
+merge). LocalFlow merges locally and pushes nothing. Each PR description is saved under .factory/prs/.
 """
 
 from __future__ import annotations
@@ -76,6 +77,38 @@ class LocalFlow:
             raise DeliveryError(f"local merge failed: {e}") from e
         R.git(self.repo, "branch", "-D", branch, check=False)
         return Delivered(R.head(self.repo), str(pr_file))
+
+
+class PushFlow(LocalFlow):
+    """Local --no-ff merges by the factory's identity, then `git push origin <base>`.
+
+    A failed push never loses work: the merge stays on the local base branch and the next
+    delivery (or `push_base()` at the end of the run) pushes it again.
+    """
+    name = "push"
+
+    def sync_base(self) -> None:
+        R.git(self.repo, "checkout", "-q", self.base)
+        R.git(self.repo, "pull", "-q", "--no-rebase", "--no-edit", "origin", self.base, check=False)
+
+    def deliver(self, branch: str, title: str, body: str, review_comment: str) -> Delivered:
+        done = super().deliver(branch, title, body, review_comment)
+        self.push_base()
+        return done
+
+    def push_base(self) -> bool:
+        try:
+            R.git(self.repo, "push", "-q", "origin", f"{self.base}:{self.base}")
+            return True
+        except R.GitError as first:
+            # Someone (e.g. an issue bot) moved origin: merge it in and try once more.
+            R.git(self.repo, "pull", "-q", "--no-rebase", "--no-edit", "origin", self.base, check=False)
+            try:
+                R.git(self.repo, "push", "-q", "origin", f"{self.base}:{self.base}")
+                return True
+            except R.GitError as e:
+                self.log(f"push of {self.base} failed, will retry on the next delivery: {e or first}")
+                return False
 
 
 class GitHubFlow(LocalFlow):
@@ -162,16 +195,26 @@ def github_available(repo: Path) -> bool:
     url = R.git(repo, "remote", "get-url", "origin", check=False)
     if "github.com" not in url:
         return False
-    p = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
-    return p.returncode == 0
+    # Ask GitHub whether the active token works. (`gh auth status` exits non-zero when *any*
+    # stored account has a problem, even if the active one is fine.)
+    try:
+        p = subprocess.run(["gh", "api", "user", "--jq", ".login"], cwd=repo, capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0 and bool(p.stdout.strip())
 
 
 def make_flow(repo: Path, cfg: PRConfig, prs_dir: Path, log=print) -> LocalFlow:
     if cfg.mode == "local":
         return LocalFlow(repo, cfg, prs_dir, log)
-    if cfg.mode == "github" or github_available(repo):
-        if cfg.mode == "github" and not github_available(repo):
+    if cfg.mode == "github":
+        if not github_available(repo):
             raise DeliveryError("pr.mode = github, but there is no GitHub 'origin' remote or gh is not logged in.")
         return GitHubFlow(repo, cfg, prs_dir, log)
-    log("no GitHub remote or gh login: using local branches and merge commits")
+    if cfg.mode == "push" or R.has_remote(repo):
+        if not R.has_remote(repo):
+            raise DeliveryError("pr.mode = push, but the repository has no 'origin' remote.")
+        return PushFlow(repo, cfg, prs_dir, log)
+    log("no remote: using local branches and merge commits, nothing is pushed")
     return LocalFlow(repo, cfg, prs_dir, log)

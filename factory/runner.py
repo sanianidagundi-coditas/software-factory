@@ -36,14 +36,30 @@ class CommandResult:
         return asdict(self)
 
 
+ENV_PREFIX = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=('[^']*'|\"[^\"]*\"|\S*)\s+")
+
+
+def split_env_prefix(command: str) -> tuple[dict[str, str], str]:
+    """`CI=true NODE_ENV=test pnpm test` -> ({CI: true, NODE_ENV: test}, "pnpm test").
+    cmd.exe on Windows does not understand POSIX env prefixes, so the runner applies them itself."""
+    env: dict[str, str] = {}
+    while True:
+        m = ENV_PREFIX.match(command)
+        if not m:
+            return env, command
+        env[m.group(1)] = m.group(2).strip("'\"")
+        command = command[m.end():]
+
+
 def run(command: str, cwd: Path, timeout_s: int) -> CommandResult:
     if not command.strip():
         return CommandResult(command="", exit_code=None, seconds=0.0, output="")
-    env = {**os.environ, "CI": "true", "FORCE_COLOR": "0", "NO_COLOR": "1"}
+    extra, to_run = split_env_prefix(command)
+    env = {**os.environ, "CI": "true", "FORCE_COLOR": "0", "NO_COLOR": "1", **extra}
     started = time.monotonic()
     try:
         p = subprocess.run(
-            command, cwd=cwd, shell=True, capture_output=True, text=True,
+            to_run, cwd=cwd, shell=True, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout_s, env=env,
             stdin=subprocess.DEVNULL,
         )
@@ -78,7 +94,10 @@ def strip_ansi(s: str) -> str:
 FAIL_PATTERNS = [
     re.compile(r"^FAILED (\S+::\S+)", re.M),  # pytest -q / -rA summary
     re.compile(r"^ERROR (\S+::\S+)", re.M),  # pytest collection/fixture errors
-    re.compile(r"^\s*FAIL\s+(\S+\.(?:[cm]?[jt]sx?))\b", re.M),  # jest / vitest file
+    # vitest: " FAIL  src/a.test.ts > suite > name", also behind a pnpm prefix "apps/api test: "
+    re.compile(r"^(?:\S+ (?:test|test:\w+): )?\s*FAIL\s+(\S+\.(?:[cm]?[jt]sx?)(?: > [^\n]+?)?)\s*(?:\[.*\])?\s*$", re.M),
+    re.compile(r"^(?:\S+ (?:test|test:\w+): )?\s*[×✗]\s+(\S+\.(?:[cm]?[jt]sx?) > [^\n]+?)(?:\s+\d+m?s)?\s*$", re.M),
+    re.compile(r"^\s*FAIL\s+(\S+\.(?:[cm]?[jt]sx?))\b", re.M),  # jest file
     re.compile(r"^\s*●\s+(.+?)\s*$", re.M),  # jest test title
     re.compile(r"^--- FAIL: (\S+)", re.M),  # go test
     re.compile(r"^\[ERROR\]\s+(\S+)\s+.*?(?:FAILURE|ERROR)!?", re.M),  # maven surefire
@@ -121,3 +140,52 @@ def new_failures(baseline: dict | None, current: CommandResult) -> tuple[bool, l
         # Baseline failure was unparsed (e.g. build error); can't compare by name.
         return False, []
     return False, []
+
+
+# Passed/failed counts for the live dashboard. Best effort; (None, None) when unknown.
+_CARGO = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed")
+_MAVEN = re.compile(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+)(?:, Skipped: (\d+))?")
+_UNITTEST_RAN = re.compile(r"^Ran (\d+) tests?", re.M)
+_UNITTEST_FAILED = re.compile(r"^FAILED \(([^)]*)\)", re.M)
+_SUMMARY_LINE = re.compile(r"\b\d+ (?:passed|failed)\b")
+_COUNT = re.compile(r"(\d+) (passed|failed|errors?)\b")
+_GO = re.compile(r"^\s*--- (PASS|FAIL):", re.M)
+_VITEST_TESTS = re.compile(r"^(?:\S+ (?:test|test:\w+): )?\s*Tests:?\s+(.*\d+ (?:passed|failed).*)$", re.M)
+
+
+def parse_counts(output: str) -> tuple[int | None, int | None]:
+    text = strip_ansi(output or "")
+    cargo = _CARGO.findall(text)
+    if cargo:  # one line per test binary: sum them
+        return sum(int(p) for p, _ in cargo), sum(int(f) for _, f in cargo)
+    maven = _MAVEN.findall(text)
+    if maven:  # the last one is the overall summary
+        run_, fail, err, skip = maven[-1]
+        failed = int(fail) + int(err)
+        return max(0, int(run_) - failed - int(skip or 0)), failed
+    ran = _UNITTEST_RAN.findall(text)
+    if ran:
+        total = int(ran[-1])
+        m = _UNITTEST_FAILED.findall(text)
+        failed = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d+)", m[-1])) if m else 0
+        return total - failed, failed
+    vitest = _VITEST_TESTS.findall(text)
+    if vitest:  # one "Tests  2 failed | 40 passed (42)" per workspace package: sum them
+        passed = failed = 0
+        for line in vitest:
+            for n, kind in _COUNT.findall(line):
+                if kind == "passed":
+                    passed += int(n)
+                elif kind == "failed":
+                    failed += int(n)
+        return passed, failed
+    lines = [ln for ln in text.splitlines() if _SUMMARY_LINE.search(ln)]
+    if lines:  # pytest "3 failed, 41 passed in 1s", jest "Tests: 3 failed, 41 passed", vitest
+        counts = {"passed": 0, "failed": 0}
+        for n, kind in _COUNT.findall(lines[-1]):
+            counts["passed" if kind == "passed" else "failed"] += int(n)
+        return counts["passed"], counts["failed"]
+    go = _GO.findall(text)
+    if go:
+        return go.count("PASS"), go.count("FAIL")
+    return None, None

@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .open_agent import LLMSettings
 
-# Free, tool-capable open models on OpenRouter (Dec 2026). The list changes often:
-# `python -m factory.models` prints the current ones. First = preferred; the rest are fallbacks.
-FREE_MODELS = [
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3.5-super-vl:free",
-    "google/gemma-4-26b-a4b-it:free",
-]
+# The organizers' endpoint serves one model. To use OpenRouter free models instead, set [llm]
+# base_url / api_key_env / models in factory.toml (see factory.example.toml; `python -m factory.models`).
+DEFAULT_MODELS = ["qwen3-coder-next"]
 
 # Only used with backend = "claude" (Claude Agent SDK).
 CLAUDE_STRONG = "claude-opus-5-5"
@@ -52,7 +48,11 @@ class RoleConfig:
 
 @dataclass
 class PRConfig:
-    mode: str = "auto"  # auto (GitHub if possible, else local) | github | local
+    # push: merge each task branch locally (as the factory's own git identity) and push the base
+    #       branch to origin, so no commit or merge is ever authored by a person's GitHub account.
+    # github: one GitHub pull request per task, merged with `gh` (merges show the gh account).
+    # local: local merges only, nothing pushed.  auto: push if there is an 'origin' remote, else local.
+    mode: str = "auto"
     base_branch: str = ""  # empty = the branch checked out when the run starts
     merge_method: str = "squash"  # squash | merge | rebase
     checks_timeout_s: int = 600  # wait this long for GitHub checks on each PR
@@ -62,7 +62,7 @@ class PRConfig:
 @dataclass
 class Config:
     backend: str = "openai"  # openai (any OpenAI-compatible endpoint) | claude
-    llm: LLMSettings = field(default_factory=lambda: LLMSettings(models=list(FREE_MODELS)))
+    llm: LLMSettings = field(default_factory=lambda: LLMSettings(models=list(DEFAULT_MODELS)))
     pr: PRConfig = field(default_factory=PRConfig)
     roles: dict[str, RoleConfig] = field(default_factory=dict)
     fixer_attempts: int = 2
@@ -73,6 +73,11 @@ class Config:
     max_tasks: int = 12
     max_prompt_file_chars: int = 12_000
     max_diff_chars: int = 40_000
+    # Every commit and merge the factory makes uses this identity (set in the target repo's local config).
+    git_name: str = "Software Factory Bot"
+    git_email: str = "software-factory-bot@users.noreply.github.com"
+    ask_human: bool = True  # ask the planner's open questions in the console (Floor: waiting_on_human)
+    human_timeout_s: float = 300  # then go on with the planner's default answer
 
     def role(self, name: str) -> RoleConfig:
         return self.roles.get(name) or RoleConfig()
@@ -86,10 +91,20 @@ class Config:
     def claude_model_for(self, role: str) -> str:
         return self.role(role).model or (CLAUDE_STRONG if role in STRONG_ROLES else CLAUDE_ROUTINE)
 
+    def fill_from_env(self) -> None:
+        """Endpoint settings that are not in factory.toml come from the environment / .env."""
+        if not self.llm.base_url:
+            self.llm.base_url = os.environ.get("LLM_BASE_URL", "").strip()
+        if os.environ.get("LLM_MODELS", "").strip() and self.llm.models == list(DEFAULT_MODELS):
+            self.llm.models = [m.strip() for m in os.environ["LLM_MODELS"].split(",") if m.strip()]
+        if os.environ.get("LLM_FREE_ENDPOINT", "").strip().lower() in ("1", "true", "yes"):
+            self.llm.free_endpoint = True
+
     @classmethod
     def load(cls, path: Path | None) -> "Config":
         cfg = cls(roles={r: _default_role(r) for r in ROLE_TOOLS})
         if path is None:
+            cfg.fill_from_env()
             return cfg
         data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
         for key, value in data.items():
@@ -102,6 +117,7 @@ class Config:
                 setattr(cfg, key, value)
             else:
                 raise ValueError(f"Unknown setting {key}")
+        cfg.fill_from_env()
         if cfg.backend not in ("openai", "claude"):
             raise ValueError("backend must be 'openai' or 'claude'")
         if cfg.pr.mode not in ("auto", "github", "local"):

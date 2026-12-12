@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from .browser import STEP_KINDS, BrowserError
 from .repo import SKIP_DIRS, read_text, tail_lines
 from .runner import run
 
@@ -64,6 +65,19 @@ SPECS: dict[str, dict[str, Any]] = {
         "run_command", "Run a non-interactive shell command in the repository root (tests, linters, builds). "
         "Git commands that change state are refused. Output is the last 150 lines.",
         {"command": {"type": "string"}}, ["command"]),
+    "browser_check": _fn(
+        "browser_check", "Open the running app in a real browser (headless Chromium), do what a user would do, "
+        "check that text is visible, and save a screenshot. The app's servers are started for you. "
+        "Use it to verify a screen you built or are reviewing.",
+        {"path": {"type": "string", "description": "Page path, e.g. '/' or '/projects/new'"},
+         "steps": {"type": "array", "description": "Actions in order. Each is one object, for example "
+                   "{\"fill\": \"label=Email\", \"value\": \"a@b.co\"}, {\"click\": \"role=button[name='Save']\"}, "
+                   "{\"press\": \"label=Search\", \"key\": \"Enter\"}, {\"goto\": \"/login\"}, "
+                   "{\"wait_for\": \"text=Saved\"}. Selectors are Playwright selectors (text=, role=, label=, css).",
+                   "items": {"type": "object"}},
+         "expect_text": {"type": "array", "items": {"type": "string"},
+                         "description": "Texts that must be visible at the end"}},
+        ["path"]),
 }
 
 READ_ONLY = ["read_file", "list_files", "search"]
@@ -72,9 +86,9 @@ ALL = READ_ONLY + ["write_file", "edit_file", "run_command"]
 ROLE_TOOLS: dict[str, list[str]] = {
     "scout": READ_ONLY + ["run_command"],
     "planner": READ_ONLY,
-    "builder": ALL,
-    "fixer": ALL,
-    "review_task": READ_ONLY,
+    "builder": ALL + ["browser_check"],
+    "fixer": ALL + ["browser_check"],
+    "review_task": READ_ONLY + ["browser_check"],
     "review_final": READ_ONLY,
     "replanner": [],
     "reporter": [],
@@ -85,10 +99,15 @@ class Toolbox:
     def __init__(self, repo: Path, command_timeout_s: int = 300):
         self.repo = repo.resolve()
         self.timeout = command_timeout_s
+        self.browser = None  # a browser.Browser once the scout found how to serve the app
         self.handlers: dict[str, Callable[..., str]] = {
             "read_file": self.read_file, "list_files": self.list_files, "search": self.search,
             "write_file": self.write_file, "edit_file": self.edit_file, "run_command": self.run_command,
+            "browser_check": self.browser_check,
         }
+
+    def specs_for(self, role: str) -> list[dict[str, Any]]:
+        return [SPECS[n] for n in ROLE_TOOLS[role] if n != "browser_check" or self.browser is not None]
 
     def call(self, name: str, args: dict[str, Any]) -> str:
         if name not in self.handlers:
@@ -192,6 +211,22 @@ class Toolbox:
         res = run(command, self.repo, self.timeout)
         status = "TIMED OUT" if res.timed_out else f"exit code {res.exit_code}"
         return f"[{status}]\n{tail_lines(res.output, 150)}"
+
+
+    def browser_check(self, path: str = "/", steps: list | None = None, expect_text: list | None = None) -> str:
+        if self.browser is None:
+            raise ToolError("No browser check for this repository (no way to serve the app was found).")
+        if steps is not None and not isinstance(steps, list):
+            raise ToolError("steps must be a list of objects.")
+        for st in steps or []:
+            if not isinstance(st, dict) or not any(k in st for k in STEP_KINDS):
+                raise ToolError(f"Each step must be an object with one of {list(STEP_KINDS)}; got {st!r}.")
+        try:
+            return self.browser.check(path or "/", steps or [], [str(t) for t in expect_text or []])
+        except BrowserError as e:
+            raise ToolError(str(e)) from None
+        except Exception as e:  # a browser problem must not end the agent's work
+            raise ToolError(f"Browser check failed: {type(e).__name__}: {str(e)[:500]}") from None
 
 
 def specs_for(role: str) -> list[dict[str, Any]]:

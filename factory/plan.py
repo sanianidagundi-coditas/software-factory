@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 # Fields the script adds to tasks; agents never see them in their schemas.
-INTERNAL_FIELDS = ("commit", "pr", "blocked_reason", "notes")
+INTERNAL_FIELDS = ("commit", "pr", "blocked_reason", "notes", "issues")
 
 
 def task_num(task_id: str) -> int:

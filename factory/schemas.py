@@ -60,9 +60,16 @@ SCOUT = _obj(
             {
                 "install": STR,
                 "build": STR,
+                "typecheck": {**STR, "description": "Type check only, e.g. pnpm -r typecheck or tsc --noEmit. \"\" if none."},
                 "lint": STR,
                 "test_all": STR,
-                "test_one": {**STR, "description": "Command with a {file} placeholder."},
+                "test_one": {**STR, "description": "Command with a {file} placeholder, or {pkg_dir} + {pkg_file} "
+                             "for a test inside a workspace package."},
+                "db_setup": {**STR, "description": "Start and reset/seed the database (e.g. docker compose up -d "
+                             "&& pnpm db:reset). Must finish on its own."},
+                "serve": {**STR, "description": "Starts the API and web app for manual use (e.g. pnpm dev). "
+                          "Runs until stopped; the script starts and stops it."},
+                "web_url": {**STR, "description": "URL of the web app once served, e.g. http://localhost:5173"},
             }
         ),
         "commands_confidence": _obj(
@@ -77,11 +84,20 @@ SCOUT = _obj(
     }
 )
 
+OPEN_QUESTION = _obj(
+    {
+        "question": STR,
+        "why": {**STR, "description": "What changes for users or tests depending on the answer."},
+        "default_answer": {**STR, "description": "What you will do if nobody answers. The plan uses it."},
+    }
+)
+
 PLAN = _obj(
     {
         "requirement_points": {"type": "array", "items": REQUIREMENT_POINT},
         "tasks": {"type": "array", "items": TASK},
         "assumptions": ASSUMPTIONS,
+        "open_questions": {"type": "array", "items": OPEN_QUESTION, "maxItems": 3},
     }
 )
 

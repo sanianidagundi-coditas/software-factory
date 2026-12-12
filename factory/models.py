@@ -1,4 +1,6 @@
-"""python -m factory.models — list free OpenRouter models that support tool calling (needed by the factory)."""
+"""python -m factory.models — list free OpenRouter models that support tool calling.
+
+Only useful when [llm] points at OpenRouter; the default endpoint serves qwen3-coder-next only."""
 
 import json
 import sys

@@ -27,3 +27,9 @@ Your job:
 4. Order tasks so each one only depends on earlier ones. Put the most important behaviour first, so a partial run still delivers value.
 5. Use between 3 and 12 tasks. Every task starts with status "todo".
 6. Write each description so it can be implemented without re-reading the requirement: name the functions, endpoints, fields or messages involved.
+7. If the requirement is genuinely unclear on a point where the choice changes what users or tests would see (a field name, a validation rule, who may do what, an edge case), add it to "open_questions" (at most 3) with a short "why" and your "default_answer". A human may answer; if not, your default stands. Plan as if your default answers are correct. Do not ask about things you can find out by reading the code.
+8. The last task updates the repository README: what the new feature does and how to use or test it.
+9. When the requirement touches both the API and the web app, cover both: backend tasks first (with API tests), then frontend tasks (with component tests) that use the new endpoints.
+
+UI LIBRARY RULES SHIPPED WITH THE PROJECT'S DEPENDENCIES (follow them for every screen; may be empty):
+{{UI_RULES}}

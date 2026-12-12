@@ -24,3 +24,7 @@ Check only these things:
 
 You may open files in the repository to understand the diff. Ignore style nitpicks.
 Give each required change a severity: "blocking" (must be fixed before commit) or "minor". Use verdict "changes_requested" only when at least one change is blocking. At most 5 changes, each specific: file, what, why.
+For UI changes, a screen that restyles UI library components, or builds its own widgets where the library has one, is a blocking issue. The rules:
+{{UI_RULES}}
+
+If the diff changes a screen and you have the browser_check tool, use it: open the page, do what a user would do for this task, and check the expected text. A screen that does not render, shows console errors or fails the acceptance criteria in the browser is blocking; quote what you saw.
