@@ -22,6 +22,14 @@ def read_opt(path: str | None) -> str:
     return Path(path).read_text(encoding="utf-8").strip() if path else ""
 
 
+def default_config() -> Path | None:
+    """Without --config, use factory.toml from the current folder or the factory's own folder, if present."""
+    for p in (Path.cwd() / "factory.toml", Path(__file__).resolve().parent.parent / "factory.toml"):
+        if p.is_file():
+            return p
+    return None
+
+
 def load_dotenv(*paths: Path) -> None:
     """Minimal .env support (KEY=VALUE lines). Existing environment variables win."""
     for path in paths:
@@ -139,7 +147,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: could not set up the GitHub repo {args.create_repo}: {e}", file=sys.stderr)
             return 2
 
-    config = Config.load(Path(args.config) if args.config else None)
+    config_path = Path(args.config) if args.config else default_config()
+    if config_path:
+        print(f"config: {config_path}")
+    config = Config.load(config_path)
     if args.pr_mode:
         config.pr.mode = args.pr_mode
     elif args.create_repo and not args.fake_agents:
