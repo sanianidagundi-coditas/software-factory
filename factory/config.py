@@ -97,7 +97,7 @@ class Config:
     def fill_from_env(self) -> None:
         """Endpoint settings that are not in factory.toml come from the environment / .env."""
         if not self.llm.base_url:
-            self.llm.base_url = os.environ.get("LLM_BASE_URL", "").strip()
+            self.llm.base_url = os.environ.get(self.llm.base_url_env, "").strip().strip('"').strip("'")
         if os.environ.get("LLM_MODELS", "").strip() and self.llm.models == list(DEFAULT_MODELS):
             self.llm.models = [m.strip() for m in os.environ["LLM_MODELS"].split(",") if m.strip()]
         if os.environ.get("LLM_FREE_ENDPOINT", "").strip().lower() in ("1", "true", "yes"):

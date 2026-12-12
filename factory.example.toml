@@ -22,7 +22,7 @@ request_timeout_s = 900     # replies are slow; don't time out mid-answer
 max_context_chars = 360000  # older tool output is trimmed beyond this (~90k tokens)
 
 # Alternative: OpenRouter free models (Groq: https://api.groq.com/openai/v1 · Ollama: http://localhost:11434/v1)
-# base_url = "https://openrouter.ai/api/v1"
+# base_url_env = "OPENROUTER_BASE_URL"      # env var holding the endpoint (or set base_url directly)
 # api_key_env = "OPENROUTER_API_KEY"
 # models = ["nvidia/nemotron-3-ultra-550b-a55b:free", "google/gemma-4-31b-it:free"]  # `python -m factory.models`
 # allow_paid_models = false   # OpenRouter: only models ending in ":free" are called

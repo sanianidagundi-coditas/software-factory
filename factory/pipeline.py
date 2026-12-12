@@ -13,6 +13,7 @@ from typing import Protocol
 from . import audit
 from . import deps
 from . import plan as P
+from . import private_deps
 from . import repo as R
 from . import report_page
 from . import secrets_guard
@@ -91,6 +92,7 @@ class Pipeline:
                                     enabled=config.ask_human)
         self.browser_checks: list[dict] = []  # one real-browser check per UI task (browser_checks.json)
         self.ui_rules = ""  # agent rules shipped inside UI library packages, found after install
+        self.private = private_deps.PrivateDeps()  # workspace packages left out: private registry, no token
         self.issues_remote = issues_remote  # remote whose GitHub issues are the new stories
         self.pages = pages  # publish docs/report/ with GitHub Pages when the repo is on GitHub
         self.page_url = ""
@@ -262,6 +264,7 @@ class Pipeline:
         self.profile = profile
         self.state.save_json("repo_profile.json", profile)
         self.state.add_assumptions("scout", profile.get("assumptions"))
+        self.skip_private_packages(cmds)
 
         t = self.cfg.command_timeout_s
         self.stage("baseline", "Baseline: running install, build, lint and tests before any change")
@@ -289,6 +292,30 @@ class Pipeline:
             self.state.log("install/build changed tracked files; restoring them")
             R.reset_to(self.repo, R.head(self.repo))
         self.state.log("baseline recorded: " + self.baseline_summary(), milestone=True)
+
+    def skip_private_packages(self, cmds: dict) -> None:
+        """A private registry with no token here must not stop the run: leave out the workspace packages
+        that need it, so the rest still installs, builds and tests. Recorded as a factory decision."""
+        try:
+            self.private = private_deps.detect(self.repo)
+        except Exception as e:  # never let this check fail the run
+            self.state.log(f"private registry check skipped: {type(e).__name__}: {e}")
+            return
+        if not self.private.active:
+            return
+        changes = private_deps.apply(self.repo, cmds, self.private)
+        self.state.save_json("repo_profile.json", self.profile)
+        for name, (before, after) in changes.items():
+            self.state.log(f"private registry: {name}: `{before}` -> `{after or '(off)'}`")
+        scopes = ", ".join(sorted(self.private.scopes))
+        self.state.add_decision(
+            f"No registry token for {scopes}: how should the workspace be installed?",
+            f"Leave out {', '.join(self.private.excluded)}; install, build and test "
+            f"{', '.join(self.private.kept) or 'the rest'}"
+            + ("; browser checks off (the web app needs the private library)" if self.private.excluded_web else ""),
+            "factory",
+            "The token is optional for a run. Without it the whole install would fail, so nothing could be "
+            "tested. Code in the left-out packages is still written against the real library.")
 
     def setup_browser(self) -> None:
         cmds = self.profile.get("commands", {})
@@ -359,6 +386,8 @@ class Pipeline:
                              + (": " + ", ".join(tests[:50]) if tests else "") )
                 if not tests:
                     lines.append(R.tail_lines(b.get("output", ""), 30))
+        if self.private.active:
+            lines.append(self.private.note())
         return "\n".join(lines) or "(none: everything passed before we started)"
 
     # ----------------------------------------------------------------- plan

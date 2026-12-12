@@ -28,9 +28,10 @@ class AgentFailed(RuntimeError):
 
 @dataclass
 class LLMSettings:
-    # Any OpenAI-compatible endpoint. Empty = LLM_BASE_URL from the environment / .env (see Config.load).
+    # Any OpenAI-compatible endpoint. Empty = the env var named by base_url_env (see Config.load).
     # Defaults below are tuned for the organizers' shared endpoint (131k-token context, ~12-15 tokens/s).
     base_url: str = ""
+    base_url_env: str = "LLM_BASE_URL"  # env var read when base_url is empty
     api_key_env: str = "LLM_API_KEY"
     free_endpoint: bool = False  # true = report cost 0 for every model (free or self-hosted endpoint)
     models: list[str] = field(default_factory=list)  # fallback chain, first = preferred
@@ -61,7 +62,7 @@ def make_client(s: LLMSettings):
     from openai import OpenAI  # imported lazily so tests can inject a fake client
 
     if not s.base_url:
-        raise AgentFailed("No model endpoint: set LLM_BASE_URL in .env (or [llm] base_url in factory.toml).")
+        raise AgentFailed(f"No model endpoint: set {s.base_url_env} in .env (or [llm] base_url in factory.toml).")
     key = os.environ.get(s.api_key_env, "")
     if not key and "localhost" not in s.base_url and "127.0.0.1" not in s.base_url:
         raise AgentFailed(f"No API key: set {s.api_key_env} (environment or .env file).")
