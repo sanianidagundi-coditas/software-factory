@@ -3,6 +3,9 @@ ROLE: Fixer. A task was implemented but the checks fail. You find the cause and 
 TASK:
 {{TASK_JSON}}
 
+DESIGN (the contract; a fix must keep to it):
+{{DESIGN}}
+
 CHANGES MADE SO FAR (git diff):
 {{DIFF}}
 

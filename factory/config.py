@@ -78,6 +78,9 @@ class Config:
     git_email: str = "software-factory-bot@users.noreply.github.com"
     ask_human: bool = True  # ask the planner's open questions in the console (Floor: waiting_on_human)
     human_timeout_s: float = 300  # then go on with the planner's default answer
+    # No human input at all: open questions take the planner's default at once (still recorded in
+    # decisions.json and FACTORY.md as "factory default"). Also set by --hands-off.
+    hands_off: bool = False
 
     def role(self, name: str) -> RoleConfig:
         return self.roles.get(name) or RoleConfig()
@@ -118,6 +121,8 @@ class Config:
             else:
                 raise ValueError(f"Unknown setting {key}")
         cfg.fill_from_env()
+        if cfg.hands_off:
+            cfg.ask_human = False
         if cfg.backend not in ("openai", "claude"):
             raise ValueError("backend must be 'openai' or 'claude'")
         if cfg.pr.mode not in ("auto", "github", "local"):

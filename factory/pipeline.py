@@ -321,6 +321,13 @@ class Pipeline:
         self.save_plan()
         self.state.log(f"plan: {len(plan['requirement_points'])} requirement points, "
                        f"{len(plan['tasks'])} tasks", milestone=True)
+        d = plan["design"]
+        self.stage("design", f"Design: {len(d['api'])} endpoints, {len(d['data_model'])} data changes, "
+                             f"{len(d['ui'])} UI parts; every task follows this contract")
+        self.save_design()
+
+    def save_design(self) -> None:
+        self.state.save_text("design.md", P.design_md(self.plan))
 
     def planner_values(self) -> dict[str, object]:
         rel = [p for p in self.profile.get("relevant_files", []) if isinstance(p, str)]
@@ -592,6 +599,7 @@ class Pipeline:
                 "ATTEMPT": n,
                 "MAX_ATTEMPTS": self.cfg.fixer_attempts,
                 "PREVIOUS_ATTEMPTS": "\n".join(attempts) or "(none)",
+                "DESIGN": P.design_md(self.plan),
             })
             if fix.get("environment_issue", "").strip():
                 raise TaskFailed(f"Environment issue: {fix['environment_issue']}")
@@ -617,6 +625,7 @@ class Pipeline:
             "LINT_COMMAND": " && ".join(c for c in (cmds.get("typecheck"), cmds.get("lint")) if c) or "(none)",
             "TASK_ID": task["id"],
             "UI_RULES": self.ui_rules or "(none found)",
+            "DESIGN": P.design_md(self.plan),
         }
 
     def review_values(self, task: dict, start_sha: str, outside: list) -> dict[str, object]:
@@ -627,6 +636,7 @@ class Pipeline:
             "FILES_OUTSIDE_PLAN": json.dumps(outside, indent=2) if outside else "(none)",
             "DIFF": R.trim(R.diff_since(self.repo, start_sha), self.cfg.max_diff_chars),
             "UI_RULES": self.ui_rules or "(none found)",
+            "DESIGN": P.design_md(self.plan),
         }
 
     # ------------------------------------------------------- change request
@@ -688,6 +698,7 @@ class Pipeline:
         self.plan = merged
         self.plan.setdefault("change_summaries", []).append(summary)
         self.save_plan()
+        self.save_design()
         self.state.log(f"replanned ({source}): {summary}", milestone=True)
         return [t["id"] for t in self.plan["tasks"] if t["id"] not in before]
 
@@ -793,6 +804,7 @@ class Pipeline:
             "REQUIREMENT": self.inp.requirement,
             "CHANGE_REQUEST": self.change_request or "(none)",
             "PLAN_WITH_STATUS": P.with_status(self.plan),
+            "DESIGN": P.design_md(self.plan) if self.plan else "(no plan)",
             "COVERAGE": json.dumps(self.coverage, indent=2) if self.coverage else "(none)",
             "BASELINE_RESULTS": before,
             "FINAL_RESULTS": self.test_results_text(self.final_tests),
@@ -811,7 +823,8 @@ class Pipeline:
         return "\n".join([
             "Plain-Python pipeline; only the agent steps use a model. Stages: scout (find stack and commands) -> "
             "baseline (install/build/lint/test before any change) -> planner (requirement points and small tasks, "
-            "open questions to a human) -> per task: builder -> checks (build, lint, task tests, full suite) -> "
+            "open questions to a human, or its own defaults when hands-off) -> design (API contract, data model, UI "
+            "parts and test strategy that every later agent works to; factory-logs/design.md) -> per task: builder -> checks (build, lint, task tests, full suite) -> "
             "fixer (up to %d attempts) -> separate reviewer agent (blocking points get one rework round) -> "
             "merge -> replanner when a change request or GitHub issue arrives -> final review -> reporter." % self.cfg.fixer_attempts,
             f"Delivery: '{flow}' flow into '{self.flow.base if self.flow else '-'}'; one branch per task; every "

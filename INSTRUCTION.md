@@ -41,8 +41,11 @@ Put the problem statement in a file, for example `problem.md`, then:
   --repo-url https://github.com/OWNER/REPO.git \
   --requirement problem.md \
   --minutes 240 \
-  --watch-minutes 30
+  --watch-minutes 30 \
+  --hands-off
 ```
+
+`--hands-off` means nobody needs to be at the keyboard. The factory never waits for an answer: each unclear point takes the planner's default at once, and is still recorded in `factory-logs/decisions.json` and FACTORY.md as decided by the factory. Leave it out if someone will watch the console and may answer questions (each waits up to 5 minutes). In `factory.toml` the same setting is `hands_off = true`.
 
 **From a PDF brief, into your own GitHub repo (fully hands-off):**
 
@@ -50,7 +53,7 @@ Put the problem statement in a file, for example `problem.md`, then:
 .venv/Scripts/python -m factory \
   --requirement brief.pdf \
   --create-repo my-solution --visibility public \
-  --minutes 240 --watch-minutes 30
+  --minutes 240 --watch-minutes 30 --hands-off
 ```
 
 - `--requirement` takes a text/Markdown file or a **PDF**. Without `--repo`/`--repo-url`, the first GitHub repository link in the document (text or clickable link) is cloned.
@@ -77,7 +80,8 @@ From here the factory works alone. Do not edit files or commit in the target rep
 | preflight | Clean tree check, git identity set, delivery mode chosen, open GitHub issues read | `factory-logs/run.json` |
 | scout | An agent finds the stack and the install, database, build, lint, test and serve commands | `factory-logs/repo_profile.json` |
 | baseline | Those commands run before any change, so later failures can be told apart | `factory-logs/baseline.json` |
-| plan | Requirement split into points and small tasks; unclear points become questions | `factory-logs/plan.json`, `decisions.json` |
+| plan | Requirement split into points and small tasks; unclear points become questions (answered by default with `--hands-off`) | `factory-logs/plan.json`, `decisions.json` |
+| design | One contract for backend and frontend: API endpoints with request/response shapes, data model changes, UI parts and their states, test strategy. Builder, Fixer and Reviewer all work to it; the Reviewer blocks code that breaks it | `factory-logs/design.md` |
 | build / fix | Per task: Builder writes code and tests, checks run, Fixer repairs failures | `factory-logs/agents/` |
 | review | A separate reviewer agent reads the diff (and clicks through the screen in a browser) | `factory-logs/prs/`, `screenshots/` |
 | pull-request | Task merged into the base branch and pushed | `git log` on GitHub |
@@ -85,7 +89,7 @@ From here the factory works alone. Do not edit files or commit in the target rep
 | final-review | Full test run and requirement coverage check; up to 3 gap tasks | `coverage.json` |
 | report | FACTORY.md written and pushed; finished issues closed; `done` sent | `FACTORY.md` |
 
-**Questions.** When the spec is unclear, the console shows a framed `THE FACTORY HAS A QUESTION` with a default answer, and the status screen shows `waiting_on_human`. Type an answer and press Enter, or just press Enter (or wait 5 minutes) to accept the default. Answering is the only input the factory needs from you.
+**Questions.** With `--hands-off` there are none: skip this paragraph. Without it, when the spec is unclear, the console shows a framed `THE FACTORY HAS A QUESTION` with a default answer, and the status screen shows `waiting_on_human`. Type an answer and press Enter, or just press Enter (or wait 5 minutes) to accept the default. Answering is the only input the factory needs from you.
 
 **Status screen.** With `FACTORY_FLOOR_URL` and `FACTORY_TOKEN` set, the factory sends its stages at the start, a heartbeat every minute (stage, what it is doing, tests, tokens) and `done` at the end, even after a crash.
 

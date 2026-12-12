@@ -58,6 +58,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="After delivering, keep polling GitHub issues this long before sending `done` "
                          "(new issues are always picked up between tasks)")
     ap.add_argument("--no-issues", action="store_true", help="Ignore GitHub issues")
+    ap.add_argument("--hands-off", action="store_true",
+                    help="Never wait for a human: open questions take the planner's default at once "
+                         "(still recorded in decisions.json and FACTORY.md)")
     ap.add_argument("--standards", help="File with code standards from the organizers")
     ap.add_argument("--report-format", help="File describing the required FACTORY.md / report format")
     ap.add_argument("--config", help="TOML config (models, endpoint, PR settings); see factory.example.toml")
@@ -110,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         config.pr.mode = "github"  # every task as a real pull request in the new repo
     if args.base_branch:
         config.pr.base_branch = args.base_branch
+    if args.hands_off:
+        config.hands_off, config.ask_human = True, False
     R.set_identity(repo, config.git_name, config.git_email)  # only the factory commits
     state = State(repo)
     state.save_text("requirement.md", requirement)

@@ -3,7 +3,8 @@
 A hands-off pipeline that takes a requirement and a git repository (local or a private GitHub repo it clones) and delivers the work the way a developer team would: **one branch per task**, each tested, checked by a separate reviewer agent, merged and pushed to the base branch by the factory's **own git identity**. It picks up **new stories from GitHub issues** during the run, **asks a human** when the spec is unclear, **clicks through the app in a real browser**, reports live to the Factory Floor, and leaves its whole trail in **`factory-logs/`** and **`FACTORY.md`** in the target repo. Agents run on **free or open-weight models** through any OpenAI-compatible endpoint.
 
 ```
-clone -> Scout -> baseline (install, db setup, build, lint, tests) -> Planner (+ open questions to a human)
+clone -> Scout -> baseline (install, db setup, build, lint, tests) -> Planner (+ open questions to a human,
+  or its own defaults with --hands-off) -> Design (API contract, data model, UI parts, test strategy)
   for each task:  branch feat/tN-... -> Builder -> checks -> Fixer (<=2) -> Reviewer agent (+ browser check)
                   -> commit factory-logs/ -> merge --no-ff (bot identity) -> push base branch
   (new GitHub issue or change-request file -> Replanner, between tasks)
@@ -34,7 +35,7 @@ Put the organizers' endpoint URL in `LLM_BASE_URL` and the team token in `LLM_AP
 From a PDF brief into a new repo in your GitHub account, each task delivered as a pull request and the run report published as a page:
 
 ```bash
-.venv/Scripts/python -m factory --requirement brief.pdf --create-repo my-solution --visibility public --minutes 240 --watch-minutes 30
+.venv/Scripts/python -m factory --requirement brief.pdf --create-repo my-solution --visibility public --minutes 240 --watch-minutes 30 --hands-off
 ```
 
 Optional flags: `--create-repo NAME`, `--visibility private|public`, `--issues-from origin|upstream`, `--no-pages`, `--watch-minutes N` (after delivering, keep polling GitHub issues N minutes before sending `done`), `--no-issues`, `--change-request-file FILE` (watched between tasks), `--standards FILE`, `--report-format FILE`, `--config factory.toml` (see `factory.example.toml`), `--pr-mode auto|push|github|local`, `--base-branch NAME`, `--floor-url URL`, `--no-floor`, `--fake-agents DIR` (dry run, no model calls).
@@ -67,6 +68,12 @@ Issues open at the start become part of the requirement. Between tasks the facto
 
 The Planner may return up to 3 `open_questions`, each with a default answer. The factory shows **waiting_on_human** on the Factory Floor and asks in its console; press Enter (or wait `human_timeout_s`, default 5 min) to keep the default. A real answer is added to the requirement as a clarification and the plan is made again. Every question, answer and who decided goes to `decisions.json` and FACTORY.md, and answers count as `human_interventions`.
 
+With `--hands-off` (or `hands_off = true` in `factory.toml`) nothing is asked and nothing waits: each question takes its default at once and is recorded as decided by the factory.
+
+## Design
+
+Along with the tasks, the Planner writes a design: every endpoint the feature adds or changes (method, path, request, response, errors), the data model changes, each screen or component with its states and the endpoints it calls, and the test strategy. It is saved as `factory-logs/design.md` and the board shows a `design` stage. The Builder, Fixer and Reviewer all get it, so backend and frontend tasks share one contract. The Reviewer blocks code that uses a different path, shape or field name. The Replanner extends it for new stories without breaking endpoints already built.
+
 ## Browser checks
 
 The Scout finds the command that serves the app (`serve`) and its URL (`web_url`). Builder, Fixer and Reviewer then get a `browser_check` tool: the factory starts the servers, opens the page in headless Chromium (Playwright), runs the steps (click, fill, press, goto, wait_for), checks the expected text, collects console errors and saves a full-page screenshot to `factory-logs/screenshots/`. Servers are stopped after every task.
@@ -93,8 +100,8 @@ The open-model loop (`factory/open_agent.py`) is built for weaker, rate-limited 
 
 Set `FACTORY_FLOOR_URL=http://<server>:8787` and `FACTORY_TOKEN=<team token>` in `.env` (or pass `--floor-url`). Without both, reporting is off. Code: `factory/floor.py`.
 
-- **Start:** a `pipeline` event with the stages `preflight, scout, baseline, plan, build, fix, review, pull-request, replan, final-review, report`.
-- **Heartbeat:** every 60 s from a background thread (so it keeps going while an agent works), plus an immediate `stage_change` / heartbeat when the stage or status changes, at most one every 3 s. Each carries `stage`, `status`, `now` (e.g. `T3 build: <title>`), `progress` (tasks done / total), `tests` (passed / failed from the latest full test run), `agents_active`, `human_interventions` (answers given by a human), `links` (repo, latest PRs, report PR) and `usage` (running token totals per model; `cost_usd: 0` with `LLM_FREE_ENDPOINT=1` and for `:free` models).
+- **Start:** a `pipeline` event with the stages `preflight, scout, baseline, plan, design, build, fix, review, pull-request, replan, final-review, report`.
+- **Heartbeat:** every 60 s from a background thread (so it keeps going while an agent works), plus an immediate `stage_change` / heartbeat at every step: a stage or status change, a new step message (each build, check, fix, review), an agent starting or finishing, new test counts, task progress or a human answer. At most one every 3 s (bursts are merged, the latest state is sent), and the 60 s timer restarts after each send, so the board is never more than 60 s behind. Each carries `stage`, `status`, `now` (e.g. `T3 build: <title>`), `progress` (tasks done / total), `tests` (passed / failed from the latest full test run), `agents_active`, `human_interventions` (answers given by a human), `links` (repo, latest PRs, report PR) and `usage` (running token totals per model; `cost_usd: 0` with `LLM_FREE_ENDPOINT=1` and for `:free` models).
 - **Artifact:** one event per merged task PR.
 - **Status:** `working`; `waiting_on_human` while a question is open; `blocked` when every model is failing or the run stops early; `done` at the end.
 - **Done:** always sent, also after a crash, e.g. `3/4 tasks merged, 1 blocked · tests 44 passed / 0 failed`. Retried 3 times.

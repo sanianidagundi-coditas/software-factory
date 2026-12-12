@@ -12,6 +12,9 @@ CHANGE REQUEST (may be empty):
 PLAN WITH FINAL STATUS:
 {{PLAN_WITH_STATUS}}
 
+DESIGN (factory-logs/design.md):
+{{DESIGN}}
+
 COVERAGE FROM THE FINAL REVIEW (may be empty if the run ended early):
 {{COVERAGE}}
 
@@ -43,6 +46,7 @@ Rules:
 1. Follow the required format if one is given. Otherwise use these sections, in this order, one or two pages in total:
    - Summary: what was asked, what was delivered, test results in one line.
    - How the factory works: the stages and agents, the models used, how work reached the base branch.
+   - Design: the API contract, data model and UI parts in a short table or list (point to factory-logs/design.md).
    - How it tested its own work: baseline run, per-task checks, the separate reviewer agent, fix attempts, final run, browser checks if any.
    - Decisions and why: every question and its answer (say who decided), and the important assumptions.
    - New stories: GitHub issues or change requests picked up during the run and what happened to them.

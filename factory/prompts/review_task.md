@@ -9,6 +9,9 @@ CODE STANDARDS:
 REPO CONVENTIONS:
 {{CONVENTIONS}}
 
+DESIGN (the contract the backend and frontend share):
+{{DESIGN}}
+
 FILES CHANGED OUTSIDE THE PLAN (with the builder's reasons):
 {{FILES_OUTSIDE_PLAN}}
 
@@ -21,6 +24,7 @@ Check only these things:
 3. Does the code break the code standards or repo conventions in a way that matters?
 4. Any obvious bug: unhandled error, wrong edge case, hard-coded secret, leftover debug code?
 5. Were files changed outside the plan without a good reason?
+6. Does the code match the design? A different endpoint path, method, request/response shape or field name than the design says is blocking, because the other side of the app relies on it.
 
 You may open files in the repository to understand the diff. Ignore style nitpicks.
 Give each required change a severity: "blocking" (must be fixed before commit) or "minor". Use verdict "changes_requested" only when at least one change is blocking. At most 5 changes, each specific: file, what, why.

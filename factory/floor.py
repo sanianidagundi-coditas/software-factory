@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-STAGES = ["preflight", "scout", "baseline", "plan", "build", "fix", "review", "pull-request",
+STAGES = ["preflight", "scout", "baseline", "plan", "design", "build", "fix", "review", "pull-request",
           "replan", "final-review", "report"]
 
 MAX_TEXT = 200
