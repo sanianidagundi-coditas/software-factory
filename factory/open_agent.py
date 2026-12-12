@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,6 +45,10 @@ class LLMSettings:
     # abandoned and retried.
     stream: bool = True
     idle_timeout_s: float = 180.0
+    stream_wall_s: float = 360.0  # hard cap per streamed reply, enforced by a watchdog thread
+    # OpenRouter `reasoning` request field, e.g. {"effort": "low"}: reasoning models otherwise can spend the
+    # whole output budget thinking and return an empty reply. Empty = not sent.
+    reasoning: dict = field(default_factory=dict)
     max_retries_per_model: int = 3
     allow_paid_models: bool = False  # OpenRouter: refuse models without the ':free' suffix
 
@@ -187,6 +192,8 @@ class OpenAgent:
                         model=model, messages=messages, temperature=self.s.temperature,
                         max_tokens=self.s.max_output_tokens,
                     )
+                    if self.s.reasoning:
+                        kwargs["extra_body"] = {"reasoning": dict(self.s.reasoning)}
                     if tools:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
@@ -239,7 +246,23 @@ class OpenAgent:
         calls: dict[int, dict] = {}
         pt = ct = 0
         start = last = time.monotonic()
+        finish, thought = None, 0
+        # Wall-clock watchdog: keep-alive comments (": PROCESSING") reset the HTTP read timeout but never
+        # reach this loop, so without it a queued or stuck reply could hold the run forever.
+        fired = threading.Event()
+
+        def _kill() -> None:
+            fired.set()
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+        watchdog = threading.Timer(self.s.stream_wall_s, _kill)
+        watchdog.daemon = True
+        watchdog.start()
         try:
+          try:
             for chunk in stream:
                 now = time.monotonic()
                 usage = getattr(chunk, "usage", None)
@@ -247,9 +270,13 @@ class OpenAgent:
                     pt = getattr(usage, "prompt_tokens", 0) or pt
                     ct = getattr(usage, "completion_tokens", 0) or ct
                 for choice in getattr(chunk, "choices", None) or []:
+                    finish = getattr(choice, "finish_reason", None) or finish
                     delta = getattr(choice, "delta", None)
                     if delta is None:
                         continue
+                    if getattr(delta, "reasoning", None) or getattr(delta, "reasoning_content", None):
+                        thought += len(getattr(delta, "reasoning", None) or getattr(delta, "reasoning_content", "") or "")
+                        last = now  # a reasoning model thinking out loud is alive, not idle
                     if getattr(delta, "content", None):
                         content.append(delta.content)
                         last = now
@@ -271,16 +298,23 @@ class OpenAgent:
                     raise _Transient(f"no output for {self.s.idle_timeout_s:.0f}s; reply abandoned")
                 if now - start > self.s.request_timeout_s:
                     raise _Transient(f"reply took over {self.s.request_timeout_s:.0f}s; abandoned")
+          except Exception as e:
+            if fired.is_set():
+                raise _Transient(f"no complete reply within {self.s.stream_wall_s:.0f}s; abandoned") from e
+            raise
         finally:
+            watchdog.cancel()
             close = getattr(stream, "close", None)
             if callable(close):
                 try:
                     close()
                 except Exception:
                     pass
+        if fired.is_set():
+            raise _Transient(f"no complete reply within {self.s.stream_wall_s:.0f}s; abandoned")
         text = "".join(content)
         if not text and not calls:
-            raise _Transient("empty streamed response")
+            raise _Transient(f"empty streamed response (finish_reason={finish}, reasoning chars={thought})")
         msg: dict[str, Any] = {"role": "assistant", "content": text}
         if calls:
             msg["tool_calls"] = [calls[i] for i in sorted(calls)]
