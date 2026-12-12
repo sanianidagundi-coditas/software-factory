@@ -16,6 +16,7 @@ models = [
   "google/gemma-4-26b-a4b-it:free",
 ]
 temperature = 0.2
+allow_paid_models = false   # OpenRouter: only models ending in ":free" are called
 max_context_chars = 240000  # older tool output is trimmed beyond this (~60k tokens)
 
 [pr]

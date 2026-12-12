@@ -89,7 +89,7 @@ REVIEW_OK = {"task_id": "T1", "verdict": "approve", "required_changes": []}
 
 
 def agent(tmp_path, model):
-    s = LLMSettings(models=["m1", "m2"], max_retries_per_model=2)
+    s = LLMSettings(base_url="http://localhost:1/v1", models=["m1", "m2"], max_retries_per_model=2)
     return OpenAgent(model, s, Toolbox(tmp_path), log=lambda *_: None)
 
 
@@ -268,3 +268,13 @@ def test_local_flow_merges_no_ff(remote_repo, tmp_path):
     done = flow.deliver("feat/t1-z", "feat(T1): z", "body", "review")
     assert git(remote_repo, "log", "-1", "--format=%s") == "Merge branch 'feat/t1-z'"
     assert done.pr_url.endswith("feat_t1-z.md")
+
+
+def test_paid_openrouter_models_are_refused(tmp_path):
+    model = FakeModel([{"role": "assistant", "content": "# R"}])
+    s = LLMSettings(base_url="https://openrouter.ai/api/v1")
+    a = OpenAgent(model, s, Toolbox(tmp_path), log=lambda *_: None)
+    with pytest.raises(AgentFailed, match="paid"):
+        a.run("reporter", "r", "p", None, ["anthropic/claude-opus-5-5"], 3)
+    assert model.requests == []  # nothing was sent
+    assert a.run("reporter", "r", "p", None, ["x/y:free"], 3).result == "# R"

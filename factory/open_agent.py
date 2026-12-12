@@ -36,6 +36,17 @@ class LLMSettings:
     max_context_chars: int = 240_000  # ~60k tokens; older tool output is trimmed beyond this
     request_timeout_s: float = 300.0
     max_retries_per_model: int = 3
+    allow_paid_models: bool = False  # OpenRouter: refuse models without the ':free' suffix
+
+
+def check_free_models(s: "LLMSettings", models: list[str]) -> None:
+    """On OpenRouter, only ':free' models cost nothing. Refuse anything else unless allowed."""
+    if s.allow_paid_models or "openrouter.ai" not in s.base_url:
+        return
+    paid = [m for m in models if not m.endswith(":free")]
+    if paid:
+        raise AgentFailed(f"Refusing paid OpenRouter models {paid}: only ':free' models are allowed "
+                          "(set [llm] allow_paid_models = true to change this).")
 
 
 def make_client(s: LLMSettings):
@@ -142,6 +153,7 @@ class OpenAgent:
 
     # --------------------------------------------------------------- chat call
     def _chat(self, messages, tools, models, usage) -> tuple[dict, str]:
+        check_free_models(self.s, models)
         chain = [m for m in models if m not in self.dead_models] or list(models)
         last = ""
         for model in chain:
