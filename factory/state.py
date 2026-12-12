@@ -20,6 +20,8 @@ class State:
         self.timeline: list[dict[str, str]] = []
         self.assumptions: list[dict[str, str]] = []
         self.total_cost_usd = 0.0
+        self.tokens_in = 0
+        self.tokens_out = 0
 
     # --- log ---------------------------------------------------------------
     def log(self, message: str, *, milestone: bool = False) -> None:

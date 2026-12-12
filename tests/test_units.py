@@ -152,11 +152,15 @@ def test_trim_and_tail():
 
 def test_config_load(tmp_path):
     f = tmp_path / "c.toml"
-    f.write_text('fixer_attempts = 2\n[roles.builder]\nmodel = "claude-sonnet-5-5"\n')
+    f.write_text('fixer_attempts = 3\n[llm]\nmodels = ["a:free", "b:free"]\n'
+                 '[roles.builder]\nmodel = "b:free"\n[pr]\nmode = "local"\n')
     cfg = Config.load(f)
-    assert cfg.fixer_attempts == 2
-    assert cfg.role("builder").model == "claude-sonnet-5-5"
-    assert cfg.role("planner").model == "claude-opus-5-5"
-    f.write_text("nope = 1\n")
-    with pytest.raises(ValueError):
-        Config.load(f)
+    assert cfg.backend == "openai" and cfg.fixer_attempts == 3 and cfg.pr.mode == "local"
+    assert cfg.models_for("builder") == ["b:free", "a:free"]  # role model first, no duplicates
+    assert cfg.models_for("planner") == ["a:free", "b:free"]
+    assert cfg.claude_model_for("planner") == "claude-opus-5-5"
+    assert cfg.claude_model_for("scout") == "claude-sonnet-5-5"
+    for bad in ("nope = 1\n", "[llm]\nnope = 1\n", '[pr]\nmode = "svn"\n'):
+        f.write_text(bad)
+        with pytest.raises(ValueError):
+            Config.load(f)

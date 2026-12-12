@@ -1,1 +1,4 @@
-claude-agent-sdk>=0.2.192
+openai>=1.60
+jsonschema>=4.20
+# Optional: only for backend = "claude"
+# claude-agent-sdk>=0.2.192

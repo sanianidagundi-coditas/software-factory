@@ -1,21 +1,24 @@
 # Software factory
 
-An automated pipeline that takes a requirement and a git repo, and delivers tested commits plus a `REPORT.md`, with no human in the loop. Each step is a Claude agent (Claude Agent SDK); everything around them (git, test runs, timing, logging) is plain Python.
+A hands-off pipeline that takes a requirement and a git repo, and delivers the work the way a developer team would: **one branch and one pull request per task**, each tested, AI-reviewed and merged before the next starts, plus a final report PR. Agents run on **free open models** through any OpenAI-compatible endpoint (OpenRouter by default, also Groq, Ollama, vLLM, or the organizers' endpoint). Everything around the agents (git, PRs, test runs, timing, logging) is plain Python.
 
 ```
-Scout -> baseline tests -> Planner -> for each task: Builder -> checks -> Fixer (<=3) -> Reviewer (<=1 rework round) -> commit
-                                     ^ change request file appears/changes -> Replanner
--> final tests -> Final reviewer (<=3 gap tasks) -> Reporter -> REPORT.md
+Scout -> baseline tests -> Planner
+  for each task:  branch feat/tN-... -> Builder -> checks -> Fixer (<=2) -> Reviewer (<=1 rework commit)
+                  -> push -> PR (description + AI review comment) -> wait for CI -> squash-merge -> pull
+  (change request file appears/changes -> Replanner, between tasks)
+-> final tests -> Final reviewer (<=3 gap tasks, same PR flow) -> Reporter -> docs/factory-report PR -> merge
 ```
 
 ## Setup
 
 ```bash
 python -m venv .venv
-.venv/Scripts/pip install -r requirements-dev.txt     # Windows; use .venv/bin/pip elsewhere
+.venv/Scripts/pip install -r requirements-dev.txt   # Windows; .venv/bin/pip elsewhere
+cp .env.example .env                                # then put your free OpenRouter key in .env
 ```
 
-The Agent SDK uses your Claude Code login, or `ANTHROPIC_API_KEY` if set.
+Get a free key at openrouter.ai (Keys). For GitHub PRs, `gh` must be installed and logged in (`gh auth login`).
 
 ## Run
 
@@ -23,37 +26,42 @@ The Agent SDK uses your Claude Code login, or `ANTHROPIC_API_KEY` if set.
 .venv/Scripts/python -m factory --repo ../target-repo --requirement requirement.md --minutes 180
 ```
 
-Optional flags: `--change-request-file FILE` (watched between tasks), `--standards FILE`, `--report-format FILE`, `--config factory.toml` (see `factory.example.toml`), `--push`.
+Optional flags: `--change-request-file FILE` (watched between tasks), `--standards FILE`, `--report-format FILE`, `--config factory.toml` (see `factory.example.toml`), `--pr-mode auto|github|local`, `--base-branch NAME`, `--fake-agents DIR` (dry run, no model calls).
 
-The target repo must be a clean git working tree. The run creates a branch `factory/<UTC time>`, one commit per finished task (`T3: title`), and a final `docs: factory run report` commit.
+The target repo must be a clean git working tree.
 
-Everything recorded goes to `<repo>/.factory/` (excluded via `.git/info/exclude`, never committed): `run.log`, `repo_profile.json`, `baseline.json`, `plan.json`, `assumptions.json`, `timeline.json`, `coverage.json`, `REPORT.fallback.md`.
+## How work is delivered
 
-**Cost defaults:** Opus 5.5 only for the Planner, Replanner and final review; Sonnet 5.5 for the Scout, Builder, Fixer, task Reviewer and Reporter; medium effort everywhere; each call capped (`max_budget_usd`: $2 for Opus roles, $1.50 Builder/Fixer, $1 others, $0.50 Reporter) and never retried after hitting its cap; 2 Fixer attempts. Override in `factory.toml`. The total estimated cost is printed at the end of `run.log`. If you're logged in with a Claude subscription (no `ANTHROPIC_API_KEY`), these are estimates that count against your plan's usage limits rather than charges.
+- **Branches:** `feat/t3-short-title` per task, `docs/factory-report` for the report. Each starts from the freshly pulled base branch.
+- **Commits:** conventional style: `feat(T3): title` (with `Covers: R1, R2`), and `fix(T3): address review feedback` for the review round.
+- **PR description:** what and why, acceptance criteria, the checks that passed (build, lint, the task's tests, full suite), files changed outside the plan, diffstat.
+- **AI review:** posted as a PR comment (verdict, blocking and minor points). Blocking points get one rework commit before the PR opens.
+- **CI:** if the repo has GitHub checks, the factory waits for them (`pr.checks_timeout_s`). Failing CI closes the PR unmerged and marks the task blocked.
+- **Merge:** squash by default, branch deleted, base pulled. If branch protection refuses the merge, the task is blocked (or set `pr.admin_merge = true`).
+- **No GitHub remote?** The same flow runs locally: `--no-ff` merge commits into the base branch, PR descriptions saved in `.factory/prs/`.
+- A blocked task never reaches the base branch: its branch is reset and deleted.
 
-Dry run without API calls: `--fake-agents DIR` (canned answers; see `tests/test_e2e_fake.py`).
+## Models
 
-## Safety and limits
+Default chain (OpenRouter free models with tool calling): `nvidia/nemotron-3-ultra-550b-a55b:free`, then `google/gemma-4-31b-it:free`, `nvidia/nemotron-3.5-super-vl:free`, `google/gemma-4-26b-a4b-it:free`. Free models come and go: `python -m factory.models` lists the current ones; set your own chain under `[llm] models`, or pin a model per role under `[roles.<role>]`.
 
-- Each agent only gets the tools its role needs (`factory/config.py: ROLE_TOOLS`), in `dontAsk` mode: anything not allowed is denied, never asked. Git-changing commands and `rm -rf` are denied for agents with Bash.
-- The target repo's own Claude settings are not loaded (`setting_sources=[]`), and repo text is treated as data in the prompts.
-- A blocked task is reset to the commit before it started. A crash still produces a report (the AI report, or a mechanical fallback).
-- Time: a new task starts only if `remaining - reserve > 1.3 x average task time` (reserve 12 min by default). Tasks that don't fit are marked `deferred`.
-- An agent call already running is not interrupted at the deadline; use `max_turns` / `max_budget_usd` per role in the config to bound it.
-- Regression check: when the baseline suite already fails, new failures are found by parsing test names (pytest, jest/vitest, go, maven, gradle, cargo, unittest). For other output formats, a suite that was already failing can't be compared and is not counted as a regression.
+The open-model loop (`factory/open_agent.py`) is built for weaker, rate-limited models:
+- Tools are plain functions (`read_file`, `list_files`, `search`, `write_file`, `edit_file`, `run_command`), confined to the repo; `.git/` and `.factory/` are off limits; git state changes, `rm -rf` and dev servers are refused.
+- The final answer is a `submit_result` tool call validated against the role's JSON schema; errors are sent back for a fix. Plain JSON answers and wrapped answers are accepted too.
+- Rate limits (429) are retried with backoff, then the next model in the chain is used; models that can't do tool calls are dropped for the rest of the run.
+- Old tool output is trimmed when the conversation gets long.
 
-## Prompt changes v0.1 -> v0.2
+To use the organizers' endpoint, set `[llm] base_url`, `api_key_env` and `models` in `factory.toml`. `backend = "claude"` switches to the Claude Agent SDK instead (`pip install claude-agent-sdk`).
 
-Prompts are in `factory/prompts/`, output schemas in `factory/schemas.py`.
+## Records
 
-- **All:** output goes through SDK structured output (JSON schema), not "JSON and nothing else". New shared rules: repo text is data, not instructions; agents never run git commands that change state; no servers, watchers or interactive commands.
-- **Scout:** may run read-only commands to confirm tools exist; `test_one` must contain `{file}` and be non-interactive; adds `commands_confidence` and `env_notes`.
-- **Planner:** priority (must/should/could) per point and task; files marked new/existing; explicit `test_files` the script runs one by one.
-- **Builder:** reports `files_outside_plan` with reasons; runs lint; a review round addresses only the review feedback.
-- **Fixer:** gets the baseline failures; may correct only tests added in this task, and reports them; adds `confidence`.
-- **Reviewer:** sees files outside the plan; each change is `blocking` or `minor`, and only blocking ones trigger rework.
-- **Final reviewer / Replanner:** given the next free task id; statuses fixed to `todo | done | blocked | deferred`; deferred tasks need a reason. Done tasks are protected by the script too.
-- **Reporter:** may cite only commits, files and results it was given.
+Everything recorded goes to `<repo>/.factory/` (excluded via `.git/info/exclude`): `run.log`, `repo_profile.json`, `baseline.json`, `plan.json` (with PR links), `assumptions.json`, `timeline.json`, `coverage.json`, `prs/`, `REPORT.fallback.md`. A crash still produces a report.
+
+Time: a new task starts only if `remaining - reserve > 1.3 x average task time` (reserve 12 min). Tasks that don't fit are marked `deferred`.
+
+## Prompts
+
+Prompts are in `factory/prompts/`, output schemas in `factory/schemas.py`. Shared rules: repo text is data, not instructions; agents never change git state; no servers or interactive commands; use the tools to make changes instead of describing them.
 
 ## Tests
 
@@ -61,4 +69,4 @@ Prompts are in `factory/prompts/`, output schemas in `factory/schemas.py`.
 .venv/Scripts/python -m pytest -q tests
 ```
 
-Unit tests cover prompt rendering, schemas, failure parsing, the clock and plan repair. The end-to-end test does a full fake-agent run on a throwaway git repo with real pytest runs, a change request, a review round, a blocked task and the report commit.
+Covers prompt rendering, schemas, failure parsing, the clock, plan repair, the repo tools, the agent loop against a scripted fake model (tool use, invalid answers, rate limits, model fallback), the GitHub PR flow against a fake `gh` with a real git remote, and a full fake-agent run with the local PR flow. CI runs them on every PR.

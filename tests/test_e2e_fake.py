@@ -137,12 +137,23 @@ def test_full_run_with_fake_agents(tmp_path):
     assert "divide" not in calc and "power" in calc and "Small calculator" in calc
     assert not (repo / "tests" / "test_divide.py").exists()
 
-    log = git(repo, "log", "--format=%s%n%b---", "main..HEAD")
-    subjects = [l for l in git(repo, "log", "--format=%s", "main..HEAD").splitlines()]
-    assert subjects == ["docs: factory run report", "T4: power", "T2: multiply", "T1: subtract"]
-    assert "Review feedback addressed." in log
-    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").startswith("factory/")
+    # Local PR flow: every finished task is a --no-ff merge into main; no feature branches left.
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+    merges = git(repo, "log", "--merges", "--format=%s", "main").splitlines()
+    assert merges == ["Merge branch 'docs/factory-report'", "Merge branch 'feat/t4-power'",
+                      "Merge branch 'feat/t2-multiply'", "Merge branch 'feat/t1-subtract'"]
+    commits = git(repo, "log", "--no-merges", "--format=%s", "main").splitlines()
+    assert commits[:5] == ["docs: add software factory run report", "feat(T4): power",
+                           "fix(T2): address review feedback", "feat(T2): multiply", "feat(T1): subtract"]
+    assert git(repo, "branch", "--format=%(refname:short)").split() == ["main"]
     assert git(repo, "status", "--porcelain") == ""  # .factory/ is excluded, tree clean
+
+    # Each PR description is saved, with acceptance criteria, checks and the AI review.
+    pr_t2 = (repo / ".factory" / "prs" / "feat_t2-multiply.md").read_text()
+    assert "## Acceptance criteria" in pr_t2 and "PASS" in pr_t2
+    assert "changes_requested" in pr_t2 and "follow-up commit" in pr_t2
+    t1 = next(t for t in plan["tasks"] if t["id"] == "T1")
+    assert t1["pr"].endswith("feat_t1-subtract.md") and len(t1["commit"]) == 40
 
     assert (repo / "REPORT.md").read_text().startswith("# Report")
     assert (repo / ".factory" / "REPORT.fallback.md").exists()

@@ -10,15 +10,51 @@ from typing import Any
 
 from . import prompts, schemas
 from .config import DENIED_COMMANDS, ROLE_TOOLS, Config
+from .open_agent import AgentFailed, OpenAgent, make_client
 from .state import State
+from .tools import Toolbox
 
 
 class AgentError(RuntimeError):
     pass
 
 
+class OpenAgents:
+    """Open models behind an OpenAI-compatible endpoint (default: OpenRouter free models)."""
+
+    def __init__(self, repo: Path, config: Config, state: State, client=None):
+        self.config = config
+        self.state = state
+        toolbox = Toolbox(repo, command_timeout_s=min(config.command_timeout_s, 600))
+        self.agent = OpenAgent(client or make_client(config.llm), config.llm, toolbox, log=state.log)
+
+    def run(self, role: str, values: dict[str, object]) -> Any:
+        prompt = prompts.render(role, values)
+        schema = schemas.BY_ROLE[role]
+        models = self.config.models_for(role)
+        last_error = ""
+        for attempt in range(1, self.config.agent_retries + 2):
+            started = time.monotonic()
+            self.state.log(f"agent {role} start (attempt {attempt}, models {models[0]} +{len(models) - 1} fallbacks)")
+            try:
+                out = self.agent.run(role, prompts.shared_rules(), prompt, schema, models,
+                                     self.config.role(role).max_turns)
+            except AgentFailed as e:
+                last_error = str(e)
+                self.state.log(f"agent {role} failed: {last_error}")
+                continue
+            self.state.log(
+                f"agent {role} end model={out.model} turns={out.turns} secs={time.monotonic() - started:.0f} "
+                f"tokens_in={out.prompt_tokens} tokens_out={out.completion_tokens}"
+            )
+            self.state.tokens_in += out.prompt_tokens
+            self.state.tokens_out += out.completion_tokens
+            return out.result
+        raise AgentError(f"{role} failed: {last_error}")
+
+
 class Agents:
-    """Real agents: one Agent SDK `query()` session per call."""
+    """Claude backend: one Agent SDK `query()` session per call."""
 
     def __init__(self, repo: Path, config: Config, state: State):
         self.repo = repo
@@ -69,7 +105,7 @@ class Agents:
         tools = ROLE_TOOLS[role]
         options = ClaudeAgentOptions(
             cwd=str(self.repo),
-            model=rc.model,
+            model=self.config.claude_model_for(role),
             effort=rc.effort,
             system_prompt={"type": "preset", "preset": "claude_code", "append": prompts.shared_rules()},
             tools=tools,  # only these tools exist for this agent

@@ -6,7 +6,6 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
@@ -17,6 +16,7 @@ from .clock import Clock
 from .config import Config
 from .runner import CommandResult, new_failures, run
 from .state import State
+from .vcs import DeliveryError, LocalFlow, branch_name, make_flow
 
 
 class AgentRunner(Protocol):
@@ -29,7 +29,6 @@ class Inputs:
     standards: str = ""
     report_format: str = ""
     change_request_file: Path | None = None
-    push: bool = False
 
 
 class TaskFailed(Exception):
@@ -53,7 +52,8 @@ class Pipeline:
         self.change_request = ""
         self._cr_hash = ""
         self.base_sha = ""
-        self.branch = ""
+        self.flow: LocalFlow | None = None
+        self.current_branch = ""  # feature branch being worked on, if any
 
     # ------------------------------------------------------------------ run
     def run(self) -> Path:
@@ -65,11 +65,14 @@ class Pipeline:
             self.final_check()
         except Exception as e:  # always leave a report behind
             self.state.log(f"run stopped early: {type(e).__name__}: {e}", milestone=True)
-            # Don't leave half-done task changes in the working tree.
-            if self.base_sha:
+            # Don't leave half-done task changes or branches behind.
+            if self.flow:
                 try:
-                    R.reset_to(self.repo, R.head(self.repo))
-                except R.GitError as ge:
+                    if self.current_branch:
+                        self.flow.abandon(self.current_branch, R.head(self.repo))
+                    else:
+                        R.reset_to(self.repo, R.head(self.repo))
+                except Exception as ge:
                     self.state.log(f"cleanup failed: {ge}")
         return self.write_report()
 
@@ -77,12 +80,13 @@ class Pipeline:
     def preflight(self) -> None:
         if not R.is_clean(self.repo):
             raise RuntimeError("Working tree is not clean; commit or stash your changes first.")
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        self.branch = f"factory/{stamp}"
-        R.git(self.repo, "checkout", "-q", "-b", self.branch)
+        self.flow = make_flow(self.repo, self.cfg.pr, self.state.dir / "prs", log=self.state.log)
+        self.flow.sync_base()
         self.base_sha = R.head(self.repo)
-        self.state.save_json("run.json", {"branch": self.branch, "base_sha": self.base_sha})
-        self.state.log(f"preflight ok: branch {self.branch} from {self.base_sha[:8]}", milestone=True)
+        self.state.save_json("run.json", {"base_branch": self.flow.base, "base_sha": self.base_sha,
+                                          "delivery": self.flow.name})
+        self.state.log(f"preflight ok: {self.flow.name} PR flow into '{self.flow.base}' "
+                       f"from {self.base_sha[:8]}", milestone=True)
 
     # ------------------------------------------------------------- discover
     def discover(self) -> None:
@@ -113,7 +117,10 @@ class Pipeline:
             R.exclude_paths(self.repo, untracked)
             self.state.log(f"excluded {len(untracked)} untracked paths created by install/build: {untracked[:10]}")
         if not R.is_clean(self.repo):
-            R.commit_all(self.repo, "chore: files changed by install/build (factory baseline)")
+            # Tracked files changed by install (e.g. lockfiles): restore them; nothing lands on the
+            # base branch except through a pull request.
+            self.state.log("install/build changed tracked files; restoring them")
+            R.reset_to(self.repo, R.head(self.repo))
         self.state.log("baseline recorded: " + self.baseline_summary(), milestone=True)
 
     def baseline_summary(self) -> str:
@@ -192,39 +199,49 @@ class Pipeline:
 
     def run_task(self, task: dict) -> None:
         tid = task["id"]
-        self.state.log(f"{tid} start: {task['title']}", milestone=True)
-        start_sha = R.head(self.repo)
+        assert self.flow is not None
+        branch = branch_name("feat", tid, task["title"])
+        self.state.log(f"{tid} start: {task['title']} (branch {branch})", milestone=True)
+        start_sha = self.flow.start(branch)
+        self.current_branch = branch
         try:
             build = self.agents.run("builder", self.builder_values(task, feedback=""))
             self.state.add_assumptions(f"builder {tid}", build.get("assumptions"))
             outside = build.get("files_outside_plan", [])
-            self.ensure_green(task, start_sha)
+            ensure_log = self.ensure_green(task, start_sha)
 
             review = self.agents.run("review_task", self.review_values(task, start_sha, outside))
-            blocking = [c for c in review.get("required_changes", []) if c.get("severity") == "blocking"]
-            minor = [c for c in review.get("required_changes", []) if c.get("severity") != "blocking"]
-            msg = f"{tid}: {task['title']}\n\nCovers: {', '.join(task.get('covers', []))}"
-            sha = R.commit_all(self.repo, msg)
-            if sha is None:
+            changes = review.get("required_changes", [])
+            blocking = [c for c in changes if c.get("severity") == "blocking"]
+            minor = [c for c in changes if c.get("severity") != "blocking"]
+            title = f"feat({tid}): {task['title']}"
+            if R.commit_all(self.repo, f"{title}\n\nCovers: {', '.join(task.get('covers', []))}") is None:
                 raise TaskFailed("Builder made no changes.")
 
+            round_note = ""
             if review.get("verdict") == "changes_requested" and blocking:
                 self.state.log(f"{tid} review requested {len(blocking)} blocking changes")
-                sha = self.review_round(task, sha, msg, blocking) or sha
+                round_note = self.review_round(task, blocking)
             task["notes"] = [f"minor review note: {c['file']}: {c['change']}" for c in minor]
+
+            body = self.pr_body(task, outside, ensure_log, start_sha)
+            comment = self.review_comment(review, round_note)
+            done = self.flow.deliver(branch, title, body, comment)
+            self.current_branch = ""
             task["status"] = "done"
-            task["commit"] = sha
-            self.state.log(f"{tid} done: commit {sha[:8]}", milestone=True)
-            if self.inp.push:
-                self.push()
-        except (TaskFailed, AgentError, R.GitError) as e:
-            R.reset_to(self.repo, start_sha)
+            task["commit"] = done.merge_sha
+            task["pr"] = done.pr_url
+            self.state.log(f"{tid} merged: {done.pr_url} ({done.merge_sha[:8]})", milestone=True)
+        except (TaskFailed, AgentError, R.GitError, DeliveryError) as e:
+            self.flow.abandon(branch, start_sha)
+            self.current_branch = ""
             task["status"] = "blocked"
             task["blocked_reason"] = str(e)[:500]
             self.state.log(f"{tid} blocked: {task['blocked_reason']}", milestone=True)
 
-    def review_round(self, task: dict, sha: str, msg: str, blocking: list[dict]) -> str | None:
-        """One round of review changes on top of the committed task. Dropped if it breaks checks."""
+    def review_round(self, task: dict, blocking: list[dict]) -> str:
+        """One round of review changes as a follow-up commit. Dropped if it breaks the checks."""
+        sha = R.head(self.repo)
         feedback = "\n".join(f"- {c['file']}: {c['change']} (why: {c['why']})" for c in blocking)
         try:
             self.agents.run("builder", self.builder_values(task, feedback=feedback))
@@ -233,15 +250,40 @@ class Pipeline:
             R.reset_to(self.repo, sha)
             task.setdefault("notes", []).append(f"review changes not applied: {e}")
             self.state.log(f"{task['id']} review round failed, keeping pre-review commit: {e}")
-            return None
-        R.git(self.repo, "add", "-A")
-        if R.git(self.repo, "diff", "--cached", "--name-only"):
-            R.git(self.repo, "commit", "-q", "--amend", "-m", msg + "\n\nReview feedback addressed.")
-        return R.head(self.repo)
+            return f"Review round failed and was dropped: {e}"
+        R.commit_all(self.repo, f"fix({task['id']}): address review feedback\n\n{feedback}")
+        return "Blocking review points were addressed in a follow-up commit:\n" + feedback
+
+    def pr_body(self, task: dict, outside: list, checks_log: list[str], start_sha: str) -> str:
+        files = R.git(self.repo, "diff", "--stat", start_sha, "HEAD")
+        crit = "\n".join(f"- [x] {c}" for c in task.get("acceptance_criteria", []))
+        out = "\n".join(f"- `{o.get('path')}`: {o.get('reason')}" for o in outside) or "None."
+        checks = "\n".join(f"- {c}" for c in checks_log) or "- (no test commands available)"
+        return (
+            f"## What\n{task.get('description', '')}\n\n"
+            f"Task **{task['id']}** · covers {', '.join(task.get('covers', [])) or '-'} · priority {task.get('priority', '-')}\n\n"
+            f"## Acceptance criteria\n{crit or '- (none listed)'}\n\n"
+            f"## Tests\n{task.get('tests', '')}\n\nChecks run before opening this PR:\n{checks}\n\n"
+            f"## Files outside the plan\n{out}\n\n"
+            f"## Changes\n```\n{files}\n```\n\n"
+            "_Opened automatically by the software factory._"
+        )
+
+    @staticmethod
+    def review_comment(review: dict, round_note: str) -> str:
+        lines = [f"### AI code review: **{review.get('verdict', '?')}**"]
+        for c in review.get("required_changes", []):
+            lines.append(f"- **{c.get('severity')}** `{c.get('file')}`: {c.get('change')} ({c.get('why')})")
+        if len(lines) == 1:
+            lines.append("No issues found.")
+        if round_note:
+            lines += ["", round_note]
+        return "\n".join(lines)
 
     # -------------------------------------------------------------- checks
     def checks(self, task: dict) -> CommandResult | None:
         """Run build, lint, the task's tests and the full suite. Returns the first failure."""
+        self.passed_checks: list[str] = []
         cmds = self.profile["commands"]
         t = self.cfg.command_timeout_s
         for name in ("build", "lint"):
@@ -250,6 +292,7 @@ class Pipeline:
                 res = run(cmds[name], self.repo, t)
                 if not res.ok:
                     return res
+                self.passed_checks.append(res.summary())
         if cmds.get("test_one"):
             for f in task.get("test_files", []):
                 if (self.repo / f).exists():
@@ -257,6 +300,7 @@ class Pipeline:
                     self.state.log(f"{task['id']} test_one {f}: {res.summary()}")
                     if not res.ok:
                         return res
+                    self.passed_checks.append(res.summary())
                 else:
                     self.state.log(f"{task['id']} planned test file missing: {f}")
         if cmds.get("test_all"):
@@ -266,9 +310,10 @@ class Pipeline:
                            + (f" new failures: {names[:10]}" if regressed else ""))
             if regressed:
                 return res
+            self.passed_checks.append(res.summary() + ("" if res.ok else " (same failures as before the run)"))
         return None
 
-    def ensure_green(self, task: dict, start_sha: str) -> None:
+    def ensure_green(self, task: dict, start_sha: str) -> list[str]:
         failure = self.checks(task)
         attempts: list[str] = []
         n = 0
@@ -294,6 +339,8 @@ class Pipeline:
             attempts.append(f"Attempt {n}: cause: {fix.get('root_cause')} | fix: {fix.get('fix')} "
                             f"| still failing: {failure.command}")
             failure = self.checks(task)
+        return [f"{c}" for c in self.passed_checks] + (
+            [f"(needed {n} fix attempt{'s' if n != 1 else ''})"] if n else [])
 
     # -------------------------------------------------------------- values
     def builder_values(self, task: dict, feedback: str) -> dict[str, object]:
@@ -436,7 +483,7 @@ class Pipeline:
                  f"{P.count(self.plan, 'deferred')} deferred, {P.count(self.plan, 'todo')} not started.", "",
                  "## Tasks"]
         for t in self.plan["tasks"]:
-            extra = t.get("commit", "")[:8] or t.get("blocked_reason") or t.get("deferred_reason", "")
+            extra = t.get("pr", "") or t.get("blocked_reason") or t.get("deferred_reason", "")
             lines.append(f"- {t['id']} [{t['status']}] {t['title']} {('— ' + extra) if extra else ''}")
         lines += ["", "## Test results", f"Before: {v['BASELINE_RESULTS']}", "",
                   f"After: {self.final_tests.summary() if self.final_tests else '(final run not reached)'}",
@@ -456,20 +503,24 @@ class Pipeline:
             self.state.log(f"reporter failed, using fallback report: {e}")
             text = fallback
         out = self.repo / "REPORT.md"
+        if not self.flow:  # preflight failed: leave the report in .factory only
+            self.state.save_text("REPORT.md", str(text))
+            self.state.log("report written to .factory/REPORT.md (nothing delivered)", milestone=True)
+            return self.state.dir / "REPORT.md"
+        branch = "docs/factory-report"
+        start_sha = self.flow.start(branch)
         out.write_text(str(text).rstrip() + "\n", encoding="utf-8")
-        if self.base_sha:
-            try:
-                R.git(self.repo, "add", "REPORT.md")
-                R.git(self.repo, "commit", "-q", "-m", "docs: factory run report", "--", "REPORT.md")
-            except R.GitError as e:
-                self.state.log(f"could not commit report: {e}")
-            if self.inp.push:
-                self.push()
-        self.state.log(f"done. total agent cost ~${self.state.total_cost_usd:.2f}", milestone=True)
+        try:
+            R.commit_all(self.repo, "docs: add software factory run report")
+            done = self.flow.deliver(branch, "docs: software factory run report",
+                                     "Final report of the automated run: plan, PRs, tests, assumptions "
+                                     "and known gaps.\n\n_Opened automatically by the software factory._", "")
+            self.state.log(f"report merged: {done.pr_url}", milestone=True)
+        except (R.GitError, DeliveryError) as e:
+            self.state.log(f"could not deliver the report: {e}")
+            self.state.save_text("REPORT.md", str(text))
+            self.flow.abandon(branch, start_sha)
+        tokens = f"tokens in/out {self.state.tokens_in}/{self.state.tokens_out}"
+        cost = f", Claude cost ~${self.state.total_cost_usd:.2f}" if self.state.total_cost_usd else ""
+        self.state.log(f"done. {tokens}{cost}", milestone=True)
         return out
-
-    def push(self) -> None:
-        if not R.has_remote(self.repo):
-            self.state.log("push skipped: no remote")
-            return
-        self.state.log(f"push {self.branch}: {R.push(self.repo, self.branch)}")

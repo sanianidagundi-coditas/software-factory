@@ -1,20 +1,32 @@
 # Copy to factory.toml and pass with --config factory.toml. Every key is optional.
-# Defaults (factory/config.py): Opus 5.5 for planner/replanner/review_final,
-# Sonnet 5.5 for everything else, all at medium effort, each call capped in USD.
 
 fixer_attempts = 2          # Fixer tries per failing task
-agent_retries = 1           # extra tries when an agent call errors (never after hitting its budget cap)
 command_timeout_s = 900     # per install/build/test command
-reserve_minutes = 12        # kept free at the end for final review, report and push
-first_task_estimate_minutes = 10
-max_tasks = 12
+reserve_minutes = 12        # kept free at the end for final review and report
+backend = "openai"          # "openai" = any OpenAI-compatible endpoint (default); "claude" = Claude Agent SDK
 
-# Cheaper still: Haiku for the scout and reporter.
-# [roles.scout]
-# model = "claude-haiku-5-5"
+[llm]
+base_url = "https://openrouter.ai/api/v1"   # Groq: https://api.groq.com/openai/v1 · Ollama: http://localhost:11434/v1
+api_key_env = "OPENROUTER_API_KEY"          # name of the env var holding the key
+# Fallback chain, first = preferred. `python -m factory.models` lists today's free tool-capable models.
+models = [
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "google/gemma-4-31b-it:free",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "google/gemma-4-26b-a4b-it:free",
+]
+temperature = 0.2
+max_context_chars = 240000  # older tool output is trimmed beyond this (~60k tokens)
 
-# Better quality, higher cost: Opus for the builder.
-# [roles.builder]
-# model = "claude-opus-5-5"
-# effort = "high"
-# max_budget_usd = 3.0
+[pr]
+mode = "auto"               # auto: GitHub PRs if origin is on GitHub and gh is logged in, else local merges
+base_branch = ""            # empty = branch checked out at start
+merge_method = "squash"     # squash | merge | rebase
+checks_timeout_s = 600      # how long to wait for CI on each PR
+admin_merge = false         # true = gh pr merge --admin (bypass branch protection)
+
+# Pin a role to a model (tried before the fallback chain):
+# [roles.planner]
+# model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+# max_turns = 30
+
