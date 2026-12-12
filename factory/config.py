@@ -65,7 +65,7 @@ class Config:
     llm: LLMSettings = field(default_factory=lambda: LLMSettings(models=list(DEFAULT_MODELS)))
     pr: PRConfig = field(default_factory=PRConfig)
     roles: dict[str, RoleConfig] = field(default_factory=dict)
-    fixer_attempts: int = 2
+    fixer_attempts: int = 4  # small models need several rounds
     agent_retries: int = 1
     command_timeout_s: int = 900
     reserve_minutes: float = 12.0

@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import repo as R
+from .audit import scrub_gh_args
+from .secrets_guard import redact
 from .config import PRConfig
 
 
@@ -71,7 +73,8 @@ class LocalFlow:
         pr_file.write_text(f"# {title}\n\n{body}\n\n---\n\n{review_comment}\n", encoding="utf-8")
         self.sync_base()
         try:
-            R.git(self.repo, "merge", "-q", "--no-ff", branch, "-m", f"Merge branch '{branch}'\n\n{title}")
+            R.check_merge_identity(self.repo)
+            R.git(self.repo, "merge", "-q", "--no-ff", branch, "-m", redact(f"Merge branch '{branch}'\n\n{title}"))
         except R.GitError as e:
             R.git(self.repo, "merge", "--abort", check=False)
             raise DeliveryError(f"local merge failed: {e}") from e
@@ -119,6 +122,7 @@ class GitHubFlow(LocalFlow):
         self._gh_impl = gh  # injectable for tests
 
     def gh(self, *args: str, check: bool = True) -> str:
+        args = scrub_gh_args(args)
         if self._gh_impl:
             return self._gh_impl(*args)
         p = subprocess.run(["gh", *args], cwd=self.repo, capture_output=True, text=True,

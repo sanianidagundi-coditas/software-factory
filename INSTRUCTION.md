@@ -62,10 +62,13 @@ Put the problem statement in a file, for example `problem.md`, then:
 - The **report page** `docs/report/index.html` (tasks, PRs, coverage, tests, decisions, screenshots, the full FACTORY.md) is merged with the report and published with GitHub Pages from `main:/docs`, at `https://<you>.github.io/<NAME>/report/`. On a private repo, Pages needs a paid plan; otherwise the page stays in the repo. Use `--no-pages` to skip publishing.
 - **Secrets:** `.env`, `*.pem`, `*.key` and similar files are never staged. Every commit is checked for tokens and for the values of secret environment variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_BASE_URL`, …, plus their host names). A match stops that commit. `factory-logs/`, FACTORY.md, PR descriptions and the report page are redacted before they are written.
 
+- **Forbidden names:** put the names that must never appear in `.env` as `FORBIDDEN_TERMS=name1,name2` (matched in any case). They are kept out of `factory-logs/`, FACTORY.md, the README section, commit messages, PR text, issue comments and Factory Floor messages. An added line that holds one, or a git identity that holds one or is not the factory's own, stops the commit. At the end, the tree and the run's commits are scanned again (`factory-logs/audit.json`). Check any repo, including this one, with `python -m factory.audit PATH`: it lists findings by term number, never the term itself.
+
 **Or with a repository you name:**
 
 - `--repo-url` clones the repository into `work/REPO` (or `--repo PATH`). With an existing clone, pass only `--repo PATH`.
 - `--minutes` is the time budget. The factory keeps 12 minutes in reserve for the final review and report.
+- `--freeze 17:00` (today, local time) or `--freeze 2026-12-12T17:00+05:30` sets the budget from the actual code freeze. With `--minutes` too, the earlier of the two wins. The final report, `factory-logs/` and the last push happen inside the reserve, before the freeze.
 - `--watch-minutes` keeps polling GitHub issues after the main work is pushed, before sending `done`. New issues are always picked up between tasks anyway.
 - `--config factory.toml` for models, endpoint, git identity and delivery mode.
 

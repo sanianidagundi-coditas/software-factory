@@ -190,18 +190,16 @@ class Toolbox:
         p = self._path(path, must_exist=True)
         text = read_text(p)
         n = text.count(old_text) if old_text else 0
-        if n == 0:
-            # Models often get line endings or trailing spaces wrong; retry normalised.
-            norm = text.replace("\r\n", "\n")
-            if old_text and norm.count(old_text.replace("\r\n", "\n")) == 1:
-                text, old_text = norm, old_text.replace("\r\n", "\n")
-                n = 1
-            else:
-                raise ToolError(f"old_text not found in {path}. Read the file again and copy the text exactly.")
         if n > 1:
             raise ToolError(f"old_text appears {n} times in {path}; include more surrounding text.")
-        p.write_text(text.replace(old_text, new_text, 1), encoding="utf-8", newline="")
-        return f"Edited {path}."
+        if n == 1:
+            p.write_text(text.replace(old_text, new_text, 1), encoding="utf-8", newline="")
+            return f"Edited {path}."
+        # Models often get line endings, indentation or trailing spaces wrong: match line by line.
+        if old_text.strip():
+            p.write_text(tolerant_replace(text, old_text, new_text, path), encoding="utf-8", newline="")
+            return f"Edited {path} (matched ignoring indentation and trailing spaces)."
+        raise ToolError(f"old_text not found in {path}. Read the file again and copy the text exactly.")
 
     def run_command(self, command: str) -> str:
         for rx in DENY:
@@ -231,3 +229,48 @@ class Toolbox:
 
 def specs_for(role: str) -> list[dict[str, Any]]:
     return [SPECS[n] for n in ROLE_TOOLS[role]]
+
+
+def tolerant_replace(text: str, old_text: str, new_text: str, path: str = "the file") -> str:
+    """Replace the one block of lines that equals `old_text` when leading and trailing whitespace of
+    every line is ignored. The block keeps the file's indentation and line endings. Raises ToolError
+    when there is no such block or more than one."""
+    eol = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+    old = old_text.replace("\r\n", "\n").split("\n")
+    while old and not old[0].strip():
+        old.pop(0)
+    while old and not old[-1].strip():
+        old.pop()
+    want = [l.strip() for l in old]
+    k = len(want)
+    hits = [i for i in range(len(lines) - k + 1) if [l.strip() for l in lines[i:i + k]] == want]
+    if not hits:
+        raise ToolError(f"old_text not found in {path}, even ignoring indentation and trailing spaces. "
+                        "Read the file again and copy the text exactly.")
+    if len(hits) > 1:
+        raise ToolError(f"old_text matches {len(hits)} places in {path} (ignoring indentation); "
+                        "include more surrounding text.")
+    i = hits[0]
+    # Each indentation the model used in old_text -> the one the file really has on that line.
+    indents: dict[str, str] = {}
+    for j, l in enumerate(old):
+        if l.strip():
+            indents.setdefault(_indent(l), _indent(lines[i + j]))
+    new_lines = new_text.replace("\r\n", "\n").split("\n")
+    if new_text.endswith("\n"):
+        new_lines.pop()  # the matched block's own line break stays
+    fixed = []
+    for l in new_lines:
+        if l.strip():
+            ind = _indent(l)
+            # The longest known indentation this line starts with; the rest of it is kept as written.
+            known = max((g for g in indents if ind.startswith(g)), key=len, default=None)
+            if known is not None:
+                l = indents[known] + l[len(known):]
+        fixed.append(l.rstrip())
+    return eol.join(lines[:i] + fixed + lines[i + k:])
+
+
+def _indent(line: str) -> str:
+    return line[:len(line) - len(line.lstrip())]

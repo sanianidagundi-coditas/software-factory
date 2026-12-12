@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from . import audit
+from . import deps
 from . import plan as P
 from . import repo as R
 from . import report_page
@@ -39,6 +41,17 @@ class Inputs:
     report_format: str = ""
     change_request_file: Path | None = None
     watch_minutes: float = 0.0  # after the work is delivered, keep polling GitHub issues this long
+
+
+UI_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html")
+UI_DIRS = ("apps/web/", "web/", "frontend/", "client/", "packages/ui/")
+
+
+def is_ui_file(path: str) -> bool:
+    path = path.replace("\\", "/")
+    if "/test" in path or ".test." in path or ".spec." in path:
+        return False
+    return path.endswith(UI_SUFFIXES) or path.startswith(UI_DIRS)
 
 
 class TaskFailed(Exception):
@@ -76,6 +89,7 @@ class Pipeline:
         self.issues_closed: set[int] = set()
         self.human = human or Human(self.floor, state, timeout_s=config.human_timeout_s,
                                     enabled=config.ask_human)
+        self.browser_checks: list[dict] = []  # one real-browser check per UI task (browser_checks.json)
         self.ui_rules = ""  # agent rules shipped inside UI library packages, found after install
         self.issues_remote = issues_remote  # remote whose GitHub issues are the new stories
         self.pages = pages  # publish docs/report/ with GitHub Pages when the repo is on GitHub
@@ -126,6 +140,28 @@ class Pipeline:
         except Exception as ge:
             self.state.log(f"cleanup failed: {ge}")
 
+    def check_identity(self) -> None:
+        """Before the first commit: only the factory's own identity commits, and no forbidden name
+        appears in it. Stops the run (nothing is delivered) otherwise."""
+        R.check_merge_identity(self.repo)
+        ident = R.git(self.repo, "var", "GIT_AUTHOR_IDENT", check=False).rsplit(">", 1)[0] + ">"
+        self.state.log(f"git identity for every commit: {secrets_guard.redact(ident)}", milestone=True)
+        if not audit.forbidden_terms():
+            self.state.log("WARNING: FORBIDDEN_TERMS is not set; the forbidden-name audit checks nothing",
+                           milestone=True)
+
+    def final_audit(self) -> None:
+        """Scan the tree and the run's commits for forbidden names; the result goes into the trail."""
+        try:
+            rev = f"{self.base_sha}..HEAD" if self.base_sha else "HEAD"
+            findings = audit.audit_repo(self.repo, rev=rev)
+            self.state.save_json("audit.json", {"terms": len(audit.forbidden_terms()), "commits": rev,
+                                                "findings": findings})
+            self.state.log(f"forbidden-name audit: {len(findings)} finding(s)"
+                           + (": " + "; ".join(findings[:10]) if findings else ""), milestone=True)
+        except Exception as e:
+            self.state.log(f"forbidden-name audit failed: {type(e).__name__}: {e}")
+
     def stage(self, name: str, now: str) -> None:
         self.state.log(f"stage {name}: {now}")
         self.floor.set(stage=name, now=now)
@@ -169,6 +205,7 @@ class Pipeline:
         self.state.log(f"preflight ok: {self.flow.name} PR flow into '{self.flow.base}' "
                        f"from {self.base_sha[:8]}", milestone=True)
         self.record_environment()
+        self.check_identity()
         repo_url = https_repo_url(R.git(self.repo, "remote", "get-url", "origin", check=False))
         if repo_url:
             self.floor.add_link("repo", repo_url)
@@ -262,6 +299,37 @@ class Pipeline:
             return
         toolbox.browser = Browser(self.repo, [serve], url, self.state.dir / "screenshots", log=self.state.log)
         self.state.log(f"browser checks on: `{serve}` -> {url}", milestone=True)
+
+    def browser_smoke(self, task: dict, start_sha: str) -> str:
+        """A real-browser check for every task that touches the UI: open the app, screenshot it
+        (factory-logs/screenshots/), report page errors. Never blocks the task; a check that can't run
+        is logged as skipped, with the reason."""
+        changed = R.changed_files(self.repo, start_sha)
+        if not any(is_ui_file(f) for f in changed):
+            return "Browser check: not a UI change."
+        toolbox = getattr(getattr(self.agents, "agent", None), "toolbox", None)
+        browser = getattr(toolbox, "browser", None)
+        record = {"task": task["id"], "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        if browser is None:
+            record.update(result="skipped", reason="no serve command / web URL found, or not the open-model backend")
+        else:
+            self.floor.set(now=f"{task['id']} checks: real browser")
+            try:
+                out = browser.check("/")
+                head = out.splitlines()[0]
+                errors = next((l for l in out.splitlines() if l.startswith("console errors:")), "")
+                shot = next((l.split(": ", 1)[1] for l in out.splitlines() if l.startswith("screenshot:")), "")
+                record.update(result="passed" if "PASSED" in head and errors.endswith("none") else "problems",
+                              detail=errors, screenshot=shot.replace(".factory/", LOGS_DIR + "/"))
+            except Exception as e:  # Chromium missing, server not starting: say so, don't fail the task
+                record.update(result="skipped", reason=f"{type(e).__name__}: {str(e)[:300]}")
+        self.browser_checks.append(record)
+        self.state.save_json("browser_checks.json", self.browser_checks)
+        line = (f"Browser check: {record['result']}"
+                + (f" ({record.get('reason') or record.get('detail')})" if record["result"] != "passed" else "")
+                + (f", screenshot `{record['screenshot']}`" if record.get("screenshot") else ""))
+        self.state.log(f"{task['id']} {line}", milestone=True)
+        return line
 
     def stop_servers(self) -> None:
         toolbox = getattr(getattr(self.agents, "agent", None), "toolbox", None)
@@ -397,6 +465,7 @@ class Pipeline:
             self.state.add_assumptions(f"builder {tid}", build.get("assumptions"))
             outside = build.get("files_outside_plan", [])
             ensure_log = self.ensure_green(task, start_sha)
+            ensure_log.append(self.browser_smoke(task, start_sha))
 
             self.stage("review", f"{tid} review: AI code review of the diff")
             review = self._agent("review_task", self.review_values(task, start_sha, outside))
@@ -539,11 +608,18 @@ class Pipeline:
         return "\n".join(lines)
 
     # -------------------------------------------------------------- checks
-    def checks(self, task: dict) -> CommandResult | None:
-        """Run build, lint, the task's tests and the full suite. Returns the first failure."""
+    def checks(self, task: dict, start_sha: str = "") -> CommandResult | None:
+        """Run the dependency check, build, lint, the task's tests and the full suite. Returns the
+        first failure."""
         self.passed_checks: list[str] = []
         cmds = self.profile["commands"]
         t = self.cfg.command_timeout_s
+        if start_sha:
+            missing = deps.undeclared_imports(self.repo, R.changed_files(self.repo, start_sha))
+            if missing:
+                self.state.log(f"{task['id']} undeclared packages: {missing}")
+                return CommandResult(command="dependency check (imports vs package.json)", exit_code=1,
+                                     seconds=0.0, output=deps.describe(missing))
         for name in ("build", "typecheck", "lint"):
             base = self.baseline.get(name) or {}
             if cmds.get(name) and base.get("exit_code") == 0:
@@ -572,8 +648,23 @@ class Pipeline:
                            + (f" new failures: {names[:10]}" if regressed else ""))
             if regressed:
                 return res
+            fewer = self.fewer_passing(res)
+            if fewer:
+                self.state.log(f"{task['id']} {fewer}")
+                return CommandResult(command=res.command, exit_code=1, seconds=res.seconds,
+                                     output=fewer + "\n\n" + res.output)
             self.passed_checks.append(res.summary() + ("" if res.ok else " (same failures as before the run)"))
         return None
+
+    def fewer_passing(self, res: CommandResult) -> str:
+        """Existing-tests guard: fewer passing tests than before the run means a test was deleted,
+        skipped or broken. Returns the reason, or "" when the count held (or can't be read)."""
+        base_passed, _ = parse_counts((self.baseline.get("test_all") or {}).get("output", ""))
+        passed, _ = parse_counts(res.output)
+        if base_passed and passed is not None and passed < base_passed:
+            return (f"Existing-tests guard: {passed} tests pass now, {base_passed} passed before the run. "
+                    "A test that existed before was removed, skipped or broken; restore it.")
+        return ""
 
     def test_one_command(self, template: str, rel_file: str) -> str:
         """Fill {file} (repo-relative), {pkg_dir} and {pkg_file} (inside the nearest package)."""
@@ -581,7 +672,7 @@ class Pipeline:
         return template.replace("{pkg_dir}", pkg_dir).replace("{pkg_file}", pkg_file).replace("{file}", rel_file)
 
     def ensure_green(self, task: dict, start_sha: str) -> list[str]:
-        failure = self.checks(task)
+        failure = self.checks(task, start_sha)
         attempts: list[str] = []
         n = 0
         while failure is not None:
@@ -607,7 +698,7 @@ class Pipeline:
                 self.state.log(f"{task['id']} fixer changed its own test {c.get('path')}: {c.get('reason')}")
             attempts.append(f"Attempt {n}: cause: {fix.get('root_cause')} | fix: {fix.get('fix')} "
                             f"| still failing: {failure.command}")
-            failure = self.checks(task)
+            failure = self.checks(task, start_sha)
         return [f"{c}" for c in self.passed_checks] + (
             [f"(needed {n} fix attempt{'s' if n != 1 else ''})"] if n else [])
 
@@ -813,9 +904,41 @@ class Pipeline:
             "ASSUMPTIONS": "\n".join(f"- [{a['source']}] {a['assumption']}" for a in self.state.assumptions) or "(none)",
             "DECISIONS": "\n".join(f"- Q: {d['question']} -> A: {d['answer']} (decided by {d['decided_by']})"
                                    for d in self.state.decisions) or "(no open questions)",
+            "HUMAN_INTERVENTIONS": str(self.state.human_interventions()),
+            "BROWSER_CHECKS": "\n".join(
+                f"- {c['task']}: {c['result']}" + (f" ({c.get('reason') or c.get('detail')})" if c["result"] != "passed" else "")
+                + (f", screenshot {c['screenshot']}" if c.get("screenshot") else "")
+                for c in self.browser_checks) or "(no UI tasks were checked in a browser)",
             "HOW_IT_WORKS": self.how_it_works(),
             "USAGE": json.dumps(self.state.usage_report() or {"note": "no model calls recorded"}),
         }
+
+    README_START = "<!-- software-factory:start -->"
+    README_END = "<!-- software-factory:end -->"
+
+    def update_readme(self) -> None:
+        """Add (or refresh) a short section in the target README: what the factory built, how to run
+        it, and where its report and trail are. Everything else in the README is left alone."""
+        path = self.repo / "README.md"
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        cmds = self.profile.get("commands", {}) if self.profile else {}
+        done = [t for t in (self.plan or {}).get("tasks", []) if t.get("status") == "done"]
+        lines = [self.README_START, "## Built by the software factory", "",
+                 "Features added in the automated run (details, decisions and test results in "
+                 "[FACTORY.md](FACTORY.md); the full trail is in [factory-logs/](factory-logs/)):", ""]
+        lines += [f"- {t['id']}: {t['title']}" for t in done] or ["- (no task was completed)"]
+        run_cmds = [(label, cmds.get(key)) for label, key in (("Install", "install"), ("Database", "db_setup"),
+                                                              ("Run", "serve"), ("Test", "test_all"))]
+        if any(c for _, c in run_cmds):
+            lines += ["", "How to run it:", ""] + [f"- {label}: `{c}`" for label, c in run_cmds if c]
+        lines.append(self.README_END)
+        block = "\n".join(lines)
+        if self.README_START in current and self.README_END in current:
+            head, rest = current.split(self.README_START, 1)
+            text = head + block + rest.split(self.README_END, 1)[1]
+        else:
+            text = current.rstrip() + ("\n\n" if current.strip() else "") + block + "\n"
+        path.write_text(secrets_guard.redact(text), encoding="utf-8")
 
     def how_it_works(self) -> str:
         flow = self.flow.name if self.flow else "none"
@@ -833,8 +956,12 @@ class Pipeline:
             f"fallback chain: {models}.",
             "Secrets: .env and key files are never staged; every commit is checked for tokens and for the values "
             "of secret environment variables; factory-logs/ and the report are redacted before they are committed.",
-            "Trail: factory-logs/ holds run.log, plan.json, decisions.json, assumptions.json, timeline.json, "
-            "baseline.json and one transcript per agent call (factory-logs/agents/).",
+            "Trail: factory-logs/ holds run.log, plan.json, decisions.json, interventions.md, assumptions.json, "
+            "timeline.json, baseline.json, browser_checks.json with screenshots/, audit.json and one transcript "
+            "per agent call (factory-logs/agents/).",
+            "Guards before every merge: packages imported but not declared in package.json go back to the fixer; "
+            "fewer passing tests than the baseline blocks the task; a forbidden-name audit checks every commit, "
+            "its message and the git identity. Every UI task gets a real-browser check with a screenshot.",
         ])
 
     def write_fallback_report(self) -> str:
@@ -853,6 +980,8 @@ class Pipeline:
                   "", "## Commits", "```", str(v["GIT_LOG"]), "```",
                   "", "## How the factory works", str(v["HOW_IT_WORKS"]),
                   "", "## Decisions", str(v["DECISIONS"]),
+                  "", f"Human interventions: {v['HUMAN_INTERVENTIONS']} (factory-logs/interventions.md)",
+                  "", "## Browser checks", str(v["BROWSER_CHECKS"]),
                   "", "## Assumptions", str(v["ASSUMPTIONS"]),
                   "", "## Timeline", str(v["TIMELINE"])]
         text = "\n".join(lines) + "\n"
@@ -862,6 +991,8 @@ class Pipeline:
     def write_report(self) -> Path:
         self.state.log("phase 5: report", milestone=True)
         self.stage("report", "Reporter: writing FACTORY.md")
+        self.final_audit()
+        self.state.write_interventions()
         fallback = self.write_fallback_report()
         try:
             text = self._agent("reporter", self.report_values())
@@ -882,6 +1013,7 @@ class Pipeline:
         start_sha = self.flow.start(branch)
         out.write_text(str(text).rstrip() + "\n", encoding="utf-8")
         try:
+            self.update_readme()
             self.write_report_page(text)
             R.commit_all(self.repo, "docs: add FACTORY.md, the software factory run report", log=self.state.log)
             tokens = f"tokens in/out {self.state.tokens_in}/{self.state.tokens_out}"

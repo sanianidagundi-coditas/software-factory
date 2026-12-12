@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from . import repo as R
@@ -34,6 +35,24 @@ def load_dotenv(*paths: Path) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
+def minutes_until(freeze: str, now: datetime | None = None) -> float:
+    """Minutes from now to the freeze: "HH:MM" (today, local time) or an ISO date-time
+    ("2026-12-12T17:00", "2026-12-12T17:00+05:30"). Raises ValueError if it is not in the future."""
+    now = now or datetime.now().astimezone()
+    text = freeze.strip()
+    if len(text) <= 5 and ":" in text:
+        h, m = (int(x) for x in text.split(":"))
+        at = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    else:
+        at = datetime.fromisoformat(text)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=now.tzinfo)
+    minutes = (at - now).total_seconds() / 60
+    if minutes <= 0:
+        raise ValueError(f"the freeze time {freeze} has already passed")
+    return minutes
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="factory", description="Automated software factory")
     ap.add_argument("--repo", help="Path to the target git repository (with --repo-url: where to clone it; "
@@ -53,7 +72,10 @@ def main(argv: list[str] | None = None) -> int:
                          "else origin)")
     ap.add_argument("--no-pages", action="store_true", help="Don't publish the report page with GitHub Pages")
     ap.add_argument("--change-request-file", help="File watched between tasks; when it appears or changes, the plan is updated")
-    ap.add_argument("--minutes", type=float, default=180, help="Time budget for the whole run")
+    ap.add_argument("--minutes", type=float, help="Time budget for the whole run (default 180, or up to --freeze)")
+    ap.add_argument("--freeze", help="Code freeze time: HH:MM today (local) or an ISO date-time. The budget "
+                    "ends there (the smaller of this and --minutes); the final report, logs and push happen "
+                    "within reserve_minutes before it")
     ap.add_argument("--watch-minutes", type=float, default=0,
                     help="After delivering, keep polling GitHub issues this long before sending `done` "
                          "(new issues are always picked up between tasks)")
@@ -71,6 +93,17 @@ def main(argv: list[str] | None = None) -> int:
                     "(default: FACTORY_FLOOR_URL; the token comes from FACTORY_TOKEN)")
     ap.add_argument("--no-floor", action="store_true", help="Don't report to the Factory Floor")
     args = ap.parse_args(argv)
+
+    if args.freeze:
+        try:
+            budget = minutes_until(args.freeze)
+        except ValueError as e:
+            ap.error(f"--freeze: {e}")
+        args.minutes = budget if args.minutes is None else min(args.minutes, budget)
+        print(f"time budget: {args.minutes:.0f} minutes (freeze {args.freeze})")
+
+    if args.minutes is None:
+        args.minutes = 180.0
 
     load_dotenv(Path.cwd() / ".env", Path(__file__).resolve().parent.parent / ".env")
     if os.environ.get("GH_TOKEN") and not os.environ.get("GITHUB_TOKEN"):

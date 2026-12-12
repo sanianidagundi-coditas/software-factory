@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import repo as R
+from .audit import scrub_gh_args
 
 MAX_BODY = 6000
 
@@ -37,6 +38,7 @@ class IssueWatcher:
         return cls(repo, log, slug=slug)
 
     def gh(self, *args: str) -> str:
+        args = scrub_gh_args(args)
         if self.slug:
             args = (*args, "-R", self.slug)
         if self._gh_impl:

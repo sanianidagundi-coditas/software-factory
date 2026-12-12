@@ -1,6 +1,6 @@
 # Copy to factory.toml and pass with --config factory.toml. Every key is optional.
 
-fixer_attempts = 2          # Fixer tries per failing task
+fixer_attempts = 4          # Fixer tries per failing task
 command_timeout_s = 900     # per install/build/test command
 reserve_minutes = 12        # kept free at the end for final review and report
 backend = "openai"          # "openai" = any OpenAI-compatible endpoint (default); "claude" = Claude Agent SDK

@@ -238,6 +238,7 @@ class Floor:
         if not self.enabled or (self._unauthorized and not force):
             return False
         try:
+            body = _scrubbed(body)
             data = json.dumps(body).encode("utf-8")
             if len(data) > MAX_BODY:
                 body.pop("usage", None)
@@ -294,3 +295,19 @@ class Floor:
         if key not in self._logged:
             self._logged.add(key)
             self.log(message)
+
+
+def _scrubbed(body: dict) -> dict:
+    """Forbidden names never go to the floor in free text. Links are left alone: they must still work."""
+    from .audit import scrub
+
+    def walk(v):
+        if isinstance(v, str):
+            return scrub(v)
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+
+    return {k: (v if k == "links" else walk(v)) for k, v in body.items()}

@@ -37,7 +37,12 @@ class LLMSettings:
     temperature: float = 0.2
     max_output_tokens: int = 4096  # ~5 min per reply at the endpoint's speed
     max_context_chars: int = 360_000  # ~90k tokens; older tool output is trimmed beyond this
-    request_timeout_s: float = 900.0  # slow shared GPUs: long replies take minutes
+    request_timeout_s: float = 900.0  # slow shared GPUs: long replies take minutes (total cap per reply)
+    # Streamed replies: long non-streamed requests can be dropped silently by the server, leaving the
+    # factory waiting for nothing. With streaming, a reply that sends no output for idle_timeout_s is
+    # abandoned and retried.
+    stream: bool = True
+    idle_timeout_s: float = 180.0
     max_retries_per_model: int = 3
     allow_paid_models: bool = False  # OpenRouter: refuse models without the ':free' suffix
 
@@ -80,6 +85,7 @@ class OpenAgent:
         self.log = log
         self.on_usage = on_usage  # called (model, prompt_tokens, completion_tokens) after each model reply
         self.dead_models: set[str] = set()  # models that failed hard this run
+        self.no_stream: set[str] = set()  # models whose server refused stream=True
         self.last_messages: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ main
@@ -174,11 +180,10 @@ class OpenAgent:
                     if tools:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
-                    resp = self.client.chat.completions.create(**kwargs)
-                    if not getattr(resp, "choices", None):
-                        raise _Transient(f"empty response: {getattr(resp, 'error', '')}")
-                    pt = (resp.usage.prompt_tokens or 0) if resp.usage else 0
-                    ct = (resp.usage.completion_tokens or 0) if resp.usage else 0
+                    if self.s.stream and model not in self.no_stream:
+                        msg, pt, ct = self._streamed(kwargs, model)
+                    else:
+                        msg, pt, ct = self._plain(kwargs)
                     usage[0] += pt
                     usage[1] += ct
                     if self.on_usage:
@@ -186,10 +191,15 @@ class OpenAgent:
                             self.on_usage(model, pt, ct)
                         except Exception:
                             pass  # accounting must never break an agent run
-                    return _as_dict(resp.choices[0].message), model
+                    return msg, model
                 except Exception as e:  # classify without depending on one SDK's classes
                     kind, wait = _classify(e)
                     last = f"{model}: {type(e).__name__}: {str(e)[:300]}"
+                    if self.s.stream and model not in self.no_stream and "stream" in str(e).lower() \
+                            and kind in ("fatal_model", "fatal"):
+                        self.no_stream.add(model)  # the server can't stream: ask again without it
+                        self.log(f"  {model} does not stream ({str(e)[:120]}); using plain requests")
+                        continue
                     self.log(f"  llm error ({kind}, attempt {attempt}) {last}")
                     if kind == "fatal_model":
                         self.dead_models.add(model)
@@ -201,6 +211,72 @@ class OpenAgent:
                 # Retries exhausted on this model (rate limits); try the next one.
                 continue
         raise AgentFailed(f"all models failed; last error: {last}")
+
+    def _plain(self, kwargs: dict) -> tuple[dict, int, int]:
+        resp = self.client.chat.completions.create(**kwargs)
+        return _from_response(resp)
+
+    def _streamed(self, kwargs: dict, model: str) -> tuple[dict, int, int]:
+        """One streamed reply, put together from its chunks. Raises _Transient when no output arrives
+        for idle_timeout_s (the HTTP read timeout covers a silent connection, the check below a stream
+        that sends only empty chunks) or the reply takes longer than request_timeout_s in total."""
+        kwargs = dict(kwargs, stream=True, stream_options={"include_usage": True},
+                      timeout=self.s.idle_timeout_s)
+        stream = self.client.chat.completions.create(**kwargs)
+        if getattr(stream, "choices", None) is not None:  # the server ignored stream=True
+            return _from_response(stream)
+        content: list[str] = []
+        calls: dict[int, dict] = {}
+        pt = ct = 0
+        start = last = time.monotonic()
+        try:
+            for chunk in stream:
+                now = time.monotonic()
+                usage = getattr(chunk, "usage", None)
+                if usage:
+                    pt = getattr(usage, "prompt_tokens", 0) or pt
+                    ct = getattr(usage, "completion_tokens", 0) or ct
+                for choice in getattr(chunk, "choices", None) or []:
+                    delta = getattr(choice, "delta", None)
+                    if delta is None:
+                        continue
+                    if getattr(delta, "content", None):
+                        content.append(delta.content)
+                        last = now
+                    for tc in getattr(delta, "tool_calls", None) or []:
+                        idx = getattr(tc, "index", None)
+                        slot = calls.setdefault(len(calls) if idx is None else idx,
+                                                {"id": "", "type": "function",
+                                                 "function": {"name": "", "arguments": ""}})
+                        if getattr(tc, "id", None):
+                            slot["id"] = tc.id
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            if getattr(fn, "name", None) and not slot["function"]["name"]:
+                                slot["function"]["name"] = fn.name
+                            if getattr(fn, "arguments", None):
+                                slot["function"]["arguments"] += fn.arguments
+                        last = now
+                if now - last > self.s.idle_timeout_s:
+                    raise _Transient(f"no output for {self.s.idle_timeout_s:.0f}s; reply abandoned")
+                if now - start > self.s.request_timeout_s:
+                    raise _Transient(f"reply took over {self.s.request_timeout_s:.0f}s; abandoned")
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        text = "".join(content)
+        if not text and not calls:
+            raise _Transient("empty streamed response")
+        msg: dict[str, Any] = {"role": "assistant", "content": text}
+        if calls:
+            msg["tool_calls"] = [calls[i] for i in sorted(calls)]
+        if not ct:  # no usage chunk from this server: estimate (~4 characters a token)
+            ct = (len(text) + sum(len(c["function"]["arguments"]) for c in calls.values())) // 4
+        return msg, pt, ct
 
     # ---------------------------------------------------------- context size
     def _fit_context(self, messages: list[dict]) -> None:
@@ -314,6 +390,14 @@ def extract_json(text: str) -> Any:
         except json.JSONDecodeError:
             continue
     return None
+
+
+def _from_response(resp: Any) -> tuple[dict, int, int]:
+    if not getattr(resp, "choices", None):
+        raise _Transient(f"empty response: {getattr(resp, 'error', '')}")
+    pt = (resp.usage.prompt_tokens or 0) if getattr(resp, "usage", None) else 0
+    ct = (resp.usage.completion_tokens or 0) if getattr(resp, "usage", None) else 0
+    return _as_dict(resp.choices[0].message), pt, ct
 
 
 def _as_dict(message: Any) -> dict:

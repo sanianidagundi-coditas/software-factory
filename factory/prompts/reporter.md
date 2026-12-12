@@ -36,6 +36,12 @@ ASSUMPTIONS MADE BY ALL WORKERS:
 QUESTIONS ON UNCLEAR POINTS, THE ANSWERS, AND WHO DECIDED (human or factory default):
 {{DECISIONS}}
 
+HUMAN INTERVENTIONS (answers a person gave; must match factory-logs/interventions.md and the Factory Floor):
+{{HUMAN_INTERVENTIONS}}
+
+REAL-BROWSER CHECKS (screenshots in factory-logs/screenshots/):
+{{BROWSER_CHECKS}}
+
 HOW THIS FACTORY WORKS (facts from the script, use them):
 {{HOW_IT_WORKS}}
 
@@ -50,6 +56,7 @@ Rules:
    - How it tested its own work: baseline run, per-task checks, the separate reviewer agent, fix attempts, final run, browser checks if any.
    - Decisions and why: every question and its answer (say who decided), and the important assumptions.
    - New stories: GitHub issues or change requests picked up during the run and what happened to them.
+   - Human interventions: state the total given above, exactly that number.
    - Where it got stuck and what humans did: blocked or deferred tasks, failures, model problems, every human answer. Say "no human touched the code" only if the commits show it.
    - Known gaps.
    - Timeline (short).

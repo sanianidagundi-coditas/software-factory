@@ -73,7 +73,8 @@ def redact(text: str, values: list[str] | None = None) -> str:
             text = text.replace(v, REDACTED)
     for pattern in TOKEN_PATTERNS.values():
         text = pattern.sub(REDACTED, text)
-    return text
+    from .audit import scrub  # names that must never be published (FORBIDDEN_TERMS)
+    return scrub(text)
 
 
 TEXT_SUFFIXES = {".md", ".json", ".log", ".txt", ".html", ".yml", ".yaml", ".csv", ".diff"}

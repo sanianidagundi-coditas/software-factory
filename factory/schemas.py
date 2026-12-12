@@ -65,7 +65,7 @@ SCOUT = _obj(
                 "test_all": STR,
                 "test_one": {**STR, "description": "Command with a {file} placeholder, or {pkg_dir} + {pkg_file} "
                              "for a test inside a workspace package."},
-                "db_setup": {**STR, "description": "Start and reset/seed the database (e.g. docker compose up -d "
+                "db_setup": {**STR, "description": "Start and reset/seed the database (e.g. docker compose up -d --wait "
                              "&& pnpm db:reset). Must finish on its own."},
                 "serve": {**STR, "description": "Starts the API and web app for manual use (e.g. pnpm dev). "
                           "Runs until stopped; the script starts and stops it."},

@@ -169,7 +169,11 @@ def ui_rules(repo: Path, max_chars: int = 12000) -> str:
         rel = p.relative_to(repo).as_posix()
         full = p.with_name("llms-full.txt")
         extra = f". Fuller rules: {full.relative_to(repo).as_posix()}" if full.exists() else ""
-        parts.append(f"===== {pkg} ({rel}){extra} =====\n{trim(read_text(p), max_chars)}")
+        body = trim(read_text(p), max_chars)
+        room = max_chars * 2 - len(body)  # llms-full.txt gets what llms.txt leaves of twice the budget
+        if full.exists() and room > 2000:
+            body += f"\n\n----- {full.name} (start) -----\n{trim(read_text(full), room)}"
+        parts.append(f"===== {pkg} ({rel}){extra} =====\n{body}")
     return "\n\n".join(parts)
 
 
@@ -263,17 +267,31 @@ def commit_all(repo: Path, message: str, log=print) -> str | None:
 
 
 def commit_staged(repo: Path, message: str, log=print) -> str | None:
-    """Commit what is staged, after the secret guard. None when there is nothing to commit."""
-    from .secrets_guard import SecretLeak, check_staged
+    """Commit what is staged, after the secret guard and the forbidden-term audit (names in the
+    added lines or the git identity stop the commit; the message is scrubbed). None when there is
+    nothing to commit."""
+    from . import audit
+    from .secrets_guard import SecretLeak, check_staged, redact
     try:
         check_staged(repo, log=log)
-    except SecretLeak as e:
+        audit.check_staged(repo)
+        audit.check_identity(repo, bot_email(repo))
+    except (SecretLeak, audit.ForbiddenTerm) as e:
         git(repo, "reset", "-q", check=False)
         raise GitError(str(e)) from e
     if git(repo, "diff", "--cached", "--name-only") == "":
         return None
-    git(repo, "commit", "-q", "-m", message)
+    git(repo, "commit", "-q", "-m", redact(message))
     return head(repo)
+
+
+def check_merge_identity(repo: Path) -> None:
+    """Before a merge commit: the identity must be the factory's own and hold no forbidden term."""
+    from . import audit
+    try:
+        audit.check_identity(repo, bot_email(repo))
+    except audit.ForbiddenTerm as e:
+        raise GitError(str(e)) from e
 
 
 def reset_to(repo: Path, sha: str) -> None:
@@ -286,9 +304,15 @@ def has_remote(repo: Path) -> bool:
 
 
 def set_identity(repo: Path, name: str, email: str) -> None:
-    """The factory's own git name for every commit and merge (repo-local config only)."""
+    """The factory's own git name for every commit and merge (repo-local config only). The email is
+    also kept as factory.botEmail: every commit is checked against it."""
     git(repo, "config", "user.name", name)
     git(repo, "config", "user.email", email)
+    git(repo, "config", "factory.botEmail", email)
+
+
+def bot_email(repo: Path) -> str:
+    return git(repo, "config", "--local", "factory.botEmail", check=False).strip()
 
 
 def authed_url(url: str, token: str) -> str:

@@ -50,6 +50,30 @@ class State:
                                "decided_by": decided_by, "why": why})
         self.save_json("decisions.json", self.decisions)
         self.log(f"decision ({decided_by}): {question} -> {answer}", milestone=True)
+        self.write_interventions()
+
+    def human_interventions(self) -> int:
+        """Only answers a person actually gave; a default taken after the timeout is not one. The same
+        count goes to the Factory Floor (human_interventions)."""
+        return sum(d["decided_by"] == "human" for d in self.decisions)
+
+    def write_interventions(self) -> None:
+        """interventions.md: every question the factory asked, who decided, and the human total."""
+        lines = ["# Human interventions", "",
+                 f"Total human interventions: **{self.human_interventions()}** "
+                 "(answers a person gave; defaults the factory took after the timeout are listed but "
+                 "not counted).", ""]
+        if not self.decisions:
+            lines.append("The factory asked no questions in this run.")
+        for i, d in enumerate(self.decisions, 1):
+            lines += [f"## {i}. {d['question']}", "",
+                      f"- Time: {d['time']}",
+                      f"- Decided by: {d['decided_by']}" + (" (counted)" if d["decided_by"] == "human" else ""),
+                      f"- Answer: {d['answer']}"]
+            if d.get("why"):
+                lines.append(f"- Why it mattered: {d['why']}")
+            lines.append("")
+        self.save_text("interventions.md", "\n".join(lines))
 
     # --- usage ---------------------------------------------------------------
     def add_usage(self, model: str, input_tokens: int, output_tokens: int, *, calls: int = 1,
