@@ -4,3 +4,4 @@ __pycache__/
 factory.toml
 .env
 work/
+.npmrc

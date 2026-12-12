@@ -4,7 +4,9 @@ This guide takes you from a fresh machine to a finished job: how to install the 
 
 ## 1. Install (once)
 
-You need Python 3.11+, git, Node 22+ and pnpm 10 (or whatever the target project uses), Docker (if the project has a database), and the GitHub CLI `gh`. If the project installs packages from a private npm registry, put that registry's token in your user-level `~/.npmrc`; never in the repository.
+You need Python 3.11+, git, Node 22+ and pnpm 10 (or whatever the target project uses), a database if the project has one, and the GitHub CLI `gh`. If the project installs packages from a private npm registry, put that registry's token in your user-level `~/.npmrc`; never in the repository.
+
+For the database you do not need Docker. Create a free hosted Postgres (for example on neon.tech or supabase.com) and put its connection strings in the factory's `.env` as `DATABASE_URL` and `TEST_DATABASE_URL` (the test database name must end in `_test`). The factory then leaves out the Docker steps and every migrate, seed and test command uses the hosted database. Without those variables it falls back to the project's Docker Compose setup.
 
 ```bash
 git clone <this repository> software-factory
@@ -100,7 +102,7 @@ From here the factory works alone. Do not edit files or commit in the target rep
 
 ## 4. If something goes wrong
 
-- **Stopped early:** the console prints `run stopped early: ...`. A report is still written and `done` is still sent. Fix the cause (for example a missing token, or Docker not running) and start the same command again: the factory continues from the repository as it is.
+- **Stopped early:** the console prints `run stopped early: ...`. A report is still written and `done` is still sent. Fix the cause (for example a missing token, or no database reachable) and start the same command again: the factory continues from the repository as it is.
 - **Every model failing:** the status shows `blocked`. Wait for rate limits, or switch the model chain in `factory.toml` (one line: `[llm] models`) and restart.
 - **Push failed:** the factory keeps the work on the local base branch and retries on the next delivery and at the end. The log says `push of main failed`.
 - **Dry run without models:** `--fake-agents tests/fixtures/<dir>` replays canned answers. It never reports to the status screen unless `--floor-url` is given.

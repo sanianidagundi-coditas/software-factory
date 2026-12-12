@@ -110,9 +110,18 @@ class OpenAgent:
         usage = [0, 0]
         nudges = 0
         model_used = ""
+        wrap_at = max_turns - 2  # the last 3 turns: no more exploring, only the final answer
         for turn in range(1, max_turns + 1):
             self._fit_context(messages)
-            msg, model_used = self._chat(messages, tools, models, usage)
+            turn_tools = tools
+            if max_turns >= 6 and turn >= wrap_at:
+                if turn == wrap_at:
+                    messages.append({"role": "user", "content": (
+                        f"Only {max_turns - turn + 1} turns are left. Stop exploring now and give your final "
+                        "answer from what you already know" + (f" by calling `{SUBMIT}`." if schema is not None
+                                                              else " as plain text."))})
+                turn_tools = [t for t in tools if t.get("function", {}).get("name") == SUBMIT]
+            msg, model_used = self._chat(messages, turn_tools, models, usage)
             calls = msg.get("tool_calls") or []
             messages.append(_assistant_entry(msg))
 

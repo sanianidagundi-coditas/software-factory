@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import Protocol
 
 from . import audit
 from . import deps
+from . import hosted_db
 from . import plan as P
 from . import private_deps
 from . import repo as R
@@ -265,6 +267,7 @@ class Pipeline:
         self.state.save_json("repo_profile.json", profile)
         self.state.add_assumptions("scout", profile.get("assumptions"))
         self.skip_private_packages(cmds)
+        self.use_hosted_db(cmds)
 
         t = self.cfg.command_timeout_s
         self.stage("baseline", "Baseline: running install, build, lint and tests before any change")
@@ -292,6 +295,19 @@ class Pipeline:
             self.state.log("install/build changed tracked files; restoring them")
             R.reset_to(self.repo, R.head(self.repo))
         self.state.log("baseline recorded: " + self.baseline_summary(), milestone=True)
+
+    def use_hosted_db(self, cmds: dict) -> None:
+        """With DATABASE_URL set (a hosted Postgres), skip the Docker steps of db_setup."""
+        changed = hosted_db.apply(self.repo, cmds)
+        if changed:
+            before, after = changed
+            self.state.save_json("repo_profile.json", self.profile)
+            self.state.log(f"hosted database: db_setup `{before}` -> `{after or '(off)'}`", milestone=True)
+            self.state.add_decision("A hosted database is configured: does the run need Docker?",
+                                    "No: use DATABASE_URL and leave out the Docker steps of db_setup", "factory")
+        elif "docker" in (cmds.get("db_setup") or "") and not hosted_db.configured():
+            self.state.log("WARNING: db_setup needs Docker. To use a hosted Postgres instead, set DATABASE_URL "
+                           "and TEST_DATABASE_URL in the factory's .env", milestone=True)
 
     def skip_private_packages(self, cmds: dict) -> None:
         """A private registry with no token here must not stop the run: leave out the workspace packages
@@ -675,6 +691,12 @@ class Pipeline:
                     self.floor.set(now=f"{task['id']} checks: test {f}")
                     res = run(self.test_one_command(cmds["test_one"], f), self.repo, t)
                     self.state.log(f"{task['id']} test_one {f}: {res.summary()}")
+                    if not res.ok and self.db_unavailable(res):
+                        # No database on this machine (db_setup failed before any change): the test can't
+                        # run here, which says nothing about the code. Recorded, not fixed in a loop.
+                        self.state.log(f"{task['id']} test_one {f}: skipped, no database on this machine")
+                        self.passed_checks.append(f"{f}: not run (no database on this machine)")
+                        continue
                     if not res.ok:
                         return res
                     self.passed_checks.append(res.summary())
@@ -696,6 +718,16 @@ class Pipeline:
                                      output=fewer + "\n\n" + res.output)
             self.passed_checks.append(res.summary() + ("" if res.ok else " (same failures as before the run)"))
         return None
+
+    _DB_DOWN = re.compile(r"password authentication failed|ECONNREFUSED|connect ECONNREFUSED|"
+                          r"database \"[^\"]+\" does not exist|role \"[^\"]+\" does not exist|"
+                          r"getaddrinfo ENOTFOUND|Connection terminated unexpectedly", re.I)
+
+    def db_unavailable(self, res: CommandResult) -> bool:
+        """A test failed only because the database is unreachable, and it was already unreachable
+        before the run (db_setup failed in the baseline)."""
+        base = self.baseline.get("db_setup") or {}
+        return bool(base.get("command") and base.get("exit_code") != 0 and self._DB_DOWN.search(res.output or ""))
 
     def fewer_passing(self, res: CommandResult) -> str:
         """Existing-tests guard: fewer passing tests than before the run means a test was deleted,
