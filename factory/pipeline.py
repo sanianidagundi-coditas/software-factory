@@ -157,6 +157,7 @@ class Pipeline:
 
     # ------------------------------------------------------------ preflight
     def preflight(self) -> None:
+        self.stage("preflight", "Preflight: checking the repo, git identity and delivery mode")
         if not R.is_clean(self.repo):
             raise RuntimeError("Working tree is not clean; commit or stash your changes first.")
         secrets_guard.exclude_secret_files(self.repo)  # .env, keys: never staged by `git add -A`
@@ -539,6 +540,7 @@ class Pipeline:
         for name in ("build", "typecheck", "lint"):
             base = self.baseline.get(name) or {}
             if cmds.get(name) and base.get("exit_code") == 0:
+                self.floor.set(now=f"{task['id']} checks: {name}")
                 res = run(cmds[name], self.repo, t)
                 if not res.ok:
                     return res
@@ -546,6 +548,7 @@ class Pipeline:
         if cmds.get("test_one"):
             for f in task.get("test_files", []):
                 if (self.repo / f).exists():
+                    self.floor.set(now=f"{task['id']} checks: test {f}")
                     res = run(self.test_one_command(cmds["test_one"], f), self.repo, t)
                     self.state.log(f"{task['id']} test_one {f}: {res.summary()}")
                     if not res.ok:
@@ -554,6 +557,7 @@ class Pipeline:
                 else:
                     self.state.log(f"{task['id']} planned test file missing: {f}")
         if cmds.get("test_all"):
+            self.floor.set(now=f"{task['id']} checks: full test suite")
             res = run(cmds["test_all"], self.repo, t)
             regressed, names = new_failures(self.baseline.get("test_all"), res)
             self.report_tests(res)

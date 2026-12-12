@@ -127,6 +127,47 @@ def test_status_change_sends_heartbeat_immediately(rec):
     floor.done("x")
 
 
+def test_every_step_sends_a_heartbeat_without_waiting_for_the_timer(rec):
+    floor, _ = make_floor(rec.url, interval_s=60, min_gap_s=0.05)
+    floor.start()
+    steps = [
+        (lambda: floor.set(now="T1: builder writing code"), lambda e: e["now"] == "T1: builder writing code"),
+        (floor.agent_started, lambda e: e["agents_active"] == 1),
+        (lambda: floor.tests(5, 1), lambda e: e.get("tests") == {"passed": 5, "failed": 1}),
+        (floor.agent_finished, lambda e: e["agents_active"] == 0),
+        (lambda: floor.progress(1, 3), lambda e: e.get("progress") == {"done": 1, "total": 3}),
+        (floor.human_intervention, lambda e: e["human_interventions"] == 1),
+    ]
+    for step, seen in steps:
+        n = len(rec.events)
+        step()
+        assert wait_for(lambda: len(rec.events) > n and seen(rec.events[-1]), timeout=1.0)
+        assert rec.events[-1]["type"] == "heartbeat"
+    n = len(rec.events)
+    floor.set(now="T1: builder writing code")  # nothing changed: no extra send
+    floor.progress(1, 3)
+    time.sleep(0.3)
+    assert len(rec.events) == n
+    floor.done("x")
+
+
+def test_board_never_goes_quiet_longer_than_the_interval(rec):
+    """Heartbeats keep coming on the timer, with or without steps in between, until done."""
+    floor, _ = make_floor(rec.url, interval_s=0.3, min_gap_s=0.05)
+    stamps = []
+    orig = floor._post
+    floor._post = lambda body, **kw: (stamps.append(time.monotonic()), orig(body, **kw))[1]
+    floor.start()
+    for i in range(6):  # a few steps, then silence: the timer must keep beating
+        floor.set(now=f"step {i}")
+        time.sleep(0.1)
+    time.sleep(1.5)
+    floor.done("x")
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    assert len(stamps) >= 8 and max(gaps) < 0.3 + 0.25, gaps
+    assert rec.types().count("heartbeat") >= 4
+
+
 def test_rate_guard_coalesces_bursts(rec):
     floor, _ = make_floor(rec.url, interval_s=60, min_gap_s=0.5)
     floor.start()

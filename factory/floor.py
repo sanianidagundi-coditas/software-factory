@@ -129,37 +129,49 @@ class Floor:
             if status and status != self._snap["status"]:
                 self._snap["status"] = status
                 kind = kind or "heartbeat"
-            if now is not None:
+            if now is not None and now[:MAX_TEXT] != self._snap["now"]:
                 self._snap["now"] = now[:MAX_TEXT]
+                kind = kind or "heartbeat"  # a new step inside the stage
             if kind and not self._done:
                 self._pending = "stage_change" if "stage_change" in (kind, self._pending) else kind
         if kind:
             self._wake.set()
 
+    def _beat(self) -> None:
+        """Every step queues a heartbeat; min_gap merges bursts, so the latest state goes out."""
+        with self._lock:
+            if not self._done:
+                self._pending = self._pending or "heartbeat"
+        self._wake.set()
+
     def progress(self, done: int, total: int) -> None:
         with self._lock:
+            changed = self._snap.get("progress") != {"done": done, "total": total}
             self._snap["progress"] = {"done": done, "total": total}
+        if changed:
+            self._beat()
 
     def tests(self, passed: int | None, failed: int | None) -> None:
         t = {k: v for k, v in (("passed", passed), ("failed", failed)) if v is not None}
         if t:
             with self._lock:
                 self._snap["tests"] = t
+            self._beat()
 
     def human_intervention(self) -> None:
         with self._lock:
             self._snap["human_interventions"] += 1
-            if not self._done:
-                self._pending = self._pending or "heartbeat"
-        self._wake.set()
+        self._beat()
 
     def agent_started(self) -> None:
         with self._lock:
             self._snap["agents_active"] += 1
+        self._beat()
 
     def agent_finished(self) -> None:
         with self._lock:
             self._snap["agents_active"] = max(0, self._snap["agents_active"] - 1)
+        self._beat()
 
     def add_link(self, name: str, url: str) -> None:
         if not url.startswith(("http://", "https://")):
