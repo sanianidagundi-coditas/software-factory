@@ -27,6 +27,8 @@ STAGES = ["preflight", "scout", "baseline", "plan", "build", "fix", "review", "p
 MAX_TEXT = 200
 MAX_LINKS = 5
 MAX_BODY = 32_000
+# Python's default "Python-urllib/x.y" agent is refused by common bot filters (HTTP 403, "error code: 1010").
+USER_AGENT = "software-factory/1.0"
 
 
 def endpoint(url: str) -> str:
@@ -229,18 +231,35 @@ class Floor:
                 body.pop("usage", None)
                 data = json.dumps(body).encode("utf-8")
             req = urllib.request.Request(self.url, data=data, method="POST", headers={
-                "Authorization": f"Bearer {self._token}", "Content-Type": "application/json"})
+                "Authorization": f"Bearer {self._token}", "Content-Type": "application/json",
+                "User-Agent": USER_AGENT})
             with self._send_lock:
                 self._last_send = time.monotonic()
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     resp.read()
             self.sent += 1
+            if body.get("type") != "done":  # done() logs its own line
+                self.log(self._describe(body))
             return True
         except urllib.error.HTTPError as e:
             self._http_error(e)
         except Exception as e:  # unreachable, timeout, DNS, anything: never crash the factory
             self._once(f"net:{type(e).__name__}", f"floor: send failed ({type(e).__name__}: {str(e)[:150]})")
         return False
+
+    @staticmethod
+    def _describe(body: dict) -> str:
+        """One terminal line per event delivered, so the run shows what the screen shows."""
+        parts = [f"floor: {body.get('type')} sent", f"stage={body.get('stage')}", f"status={body.get('status')}"]
+        if p := body.get("progress"):
+            parts.append(f"tasks {p.get('done')}/{p.get('total')}")
+        if t := body.get("tests"):
+            parts.append(f"tests {t.get('passed', '?')} passed/{t.get('failed', '?')} failed")
+        if body.get("agents_active"):
+            parts.append(f"agents {body['agents_active']}")
+        if now := body.get("message") or body.get("now"):
+            parts.append(f"| {now[:80]}")
+        return " ".join(parts)
 
     def _http_error(self, e: urllib.error.HTTPError) -> None:
         detail = ""

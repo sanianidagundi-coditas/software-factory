@@ -82,7 +82,7 @@ def wait_for(cond, timeout=3.0):
 
 
 def test_protocol_order_and_fields(rec):
-    floor, _ = make_floor(rec.url, usage=lambda: {"llm_calls": 3, "by_model": [
+    floor, logs = make_floor(rec.url, usage=lambda: {"llm_calls": 3, "by_model": [
         {"model": "m:free", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.0}]})
     floor.start()
     first = rec.events[0]
@@ -111,6 +111,9 @@ def test_protocol_order_and_fields(rec):
     assert rec.types().count("done") == 1
     for h in rec.headers:
         assert h["Authorization"] == f"Bearer {TOKEN}" and h["Content-Type"] == "application/json"
+        assert not h["User-Agent"].startswith("Python-urllib")  # blocked by bot filters (403 / 1010)
+    assert any(l.startswith("floor: heartbeat sent stage=build status=working tasks 1/4") for l in logs)
+    assert TOKEN not in "".join(logs)
     floor.done("again")  # second call is a no-op
     assert rec.types().count("done") == 1
 
