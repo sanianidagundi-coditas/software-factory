@@ -476,7 +476,19 @@ class Pipeline:
             refs = "".join(f"\nRefs {self.issue_ref(n)}" for n in task.get("issues", []))
             if R.commit_all(self.repo, f"{title}\n\nCovers: {', '.join(task.get('covers', []))}{refs}",
                             log=self.state.log) is None:
-                raise TaskFailed("Builder made no changes.")
+                if review.get("verdict") == "changes_requested":
+                    raise TaskFailed("Builder made no changes.")
+                # An earlier task already did this one (checks and review passed on the unchanged
+                # code). Count it as done so the tasks that depend on it still run.
+                self.flow.abandon(branch, start_sha)
+                self.current_branch = ""
+                task["status"] = "done"
+                task["notes"] = ["No changes needed: earlier tasks already cover this one; "
+                                 "tests and the review passed on the existing code."]
+                self.state.log(f"{tid} done without changes: already covered by earlier tasks",
+                               milestone=True)
+                self.save_plan()
+                return
 
             round_note = ""
             if review.get("verdict") == "changes_requested" and blocking:

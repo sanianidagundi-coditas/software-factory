@@ -249,19 +249,54 @@ def exclude_factory_dir(repo: Path) -> None:
     exclude_paths(repo, [".factory/"])
 
 
+_SOURCE_EXTS = (".ts", ".tsx", ".mts", ".cts")
+_COMPILED_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".d.mts", ".d.cts", ".js.map", ".d.ts.map")
+
+
+def _compiled_twin(repo: Path, rel: str) -> bool:
+    """True for compiler output: a *.tsbuildinfo, or e.g. App.js / App.d.ts / App.js.map sitting next
+    to an App.ts(x) source (what `tsc -b` writes when a tsconfig has no outDir or noEmit)."""
+    if rel.endswith(".tsbuildinfo"):
+        return True
+    name = rel.replace("\\", "/")
+    for suffix in sorted(_COMPILED_SUFFIXES, key=len, reverse=True):
+        if name.endswith(suffix):
+            stem = name[: -len(suffix)]
+            return any((repo / (stem + ext)).is_file() for ext in _SOURCE_EXTS)
+    return False
+
+
+def drop_compiled_files(repo: Path, log=print) -> list[str]:
+    """Delete new, untracked compiler output so it never reaches a commit or a review diff. Stale
+    twins also break the app: Vite and Vitest resolve `./App` to App.js before App.tsx. Only files
+    absent from HEAD are touched; anything the repo already tracks stays."""
+    new = set(git(repo, "ls-files", "--others", "--exclude-standard").splitlines())
+    new |= set(git(repo, "diff", "--name-only", "--diff-filter=A", "HEAD", check=False).splitlines())
+    dropped = sorted(f for f in new if f and _compiled_twin(repo, f))
+    for f in dropped:
+        git(repo, "rm", "-q", "--cached", "--ignore-unmatch", "--", f, check=False)
+        (repo / f).unlink(missing_ok=True)
+    if dropped:
+        log(f"dropped {len(dropped)} compiled files written next to their sources: {dropped[:8]}")
+    return dropped
+
+
 def diff_since(repo: Path, base: str) -> str:
     """Committed + uncommitted + untracked changes since `base`."""
+    drop_compiled_files(repo, log=lambda *_: None)
     git(repo, "add", "-A", "--intent-to-add")  # so new files show in the diff
     return git(repo, "diff", base, "--", ".", ":(exclude).factory")
 
 
 def changed_files(repo: Path, base: str) -> list[str]:
+    drop_compiled_files(repo, log=lambda *_: None)
     git(repo, "add", "-A", "--intent-to-add")
     out = git(repo, "diff", "--name-only", base, "--", ".", ":(exclude).factory")
     return [l for l in out.splitlines() if l]
 
 
 def commit_all(repo: Path, message: str, log=print) -> str | None:
+    drop_compiled_files(repo, log=log)
     git(repo, "add", "-A")
     return commit_staged(repo, message, log)
 

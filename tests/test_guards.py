@@ -232,3 +232,21 @@ def test_interventions_count_only_human_answers(tmp_path):
     text = (st.dir / "interventions.md").read_text(encoding="utf-8")
     assert st.human_interventions() == 1
     assert "Total human interventions: **1**" in text and "Sort order?" in text
+
+
+def test_compiled_twins_never_reach_a_commit(repo):
+    src = repo / "src"
+    src.mkdir()
+    (src / "legacy.js").write_text("module.exports = 1;\n")  # tracked JS next to nothing: kept
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "legacy")
+    (src / "App.tsx").write_text("export default 1;\n")
+    for out in ("App.js", "App.d.ts", "App.js.map", "tsconfig.tsbuildinfo"):
+        (src / out).write_text("// generated\n")
+    (src / "helper.js").write_text("export const x = 1;\n")  # hand-written JS, no TS twin: kept
+    R.diff_since(repo, R.head(repo))  # marks new files intent-to-add, like the review step does
+    assert R.commit_all(repo, "feat: app", log=lambda *_: None)
+    tracked = set(git(repo, "ls-files").split())
+    assert {"src/App.tsx", "src/helper.js", "src/legacy.js"} <= tracked
+    assert not tracked & {"src/App.js", "src/App.d.ts", "src/App.js.map", "src/tsconfig.tsbuildinfo"}
+    assert not (src / "App.js").exists()
